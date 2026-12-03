@@ -202,6 +202,9 @@ do_reboot(Default) ->
         undefined    -> Default()
     end.
 
+restart_failed({listener_start_retrying, _} = Reason) ->
+    ?LOG(warning, "Membership recovery completed; application startup is retrying locally: ~p", [Reason]),
+    {error, {application_restart_failed, Reason}};
 restart_failed(Reason) ->
     ?LOG(error, "Applications were not restarted after the membership change: ~p. The node "
                 "does not serve until they are restarted; a refusal log on the affected "

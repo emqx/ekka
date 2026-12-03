@@ -102,9 +102,159 @@ t_data_plan_heals_retained_reporters(_Config) ->
                            end
                        end).
 
+t_reporter_apps_retrying_leaves_next_broker_online(_Config) ->
+    %% Older EMQX nodes returned the listener error without application metadata.
+    check_reporter_resume([ah_app1, ah_app2, ah_app3], 2, emqx, eaddrinuse).
+
+t_reporter_apps_retrying_before_handoff(_Config) ->
+    App = ah_test_broker,
+    check_reporter_resume([ah_happ1, ah_happ2, ah_happ3], 3, App,
+                          #{application => App, reason => eaddrinuse}).
+
+t_dispatch_rechecks_minority_before_serial_heal(_Config) ->
+    Test = self(),
+    Setup = fun([_, B, _]) ->
+        ok = rpc:call(B, application, load, [{application, emqx, [{vsn, "1"}, {modules, []}]}]),
+        ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {heal_called, node()},
+            {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
+        end])
+    end,
+    with_reported_heal([ah_order1, ah_order2, ah_order3], fun complete_view/2, 3, Setup,
+        fun([A, B, C] = Nodes) ->
+            expect_heal_calls([C, B]),
+            ok = wait_until(fun() ->
+                {_, Held} = rpc:call(A, ekka_autoheal, planning_view, []),
+                Held =:= [A, C]
+            end, 100),
+            install_majority_view(A, B, C),
+            %% The coordinator only sees its majority in running_db_nodes.
+            ok = rpc:call(A, meck, expect, [ekka_mnesia, running_nodes, fun() -> [A, B] end]),
+            install_blocking_heal(C, Test),
+            ok = rpc:call(B, application, start, [emqx]),
+            expect_heal_calls([C]),
+            receive {heal_started, C, Worker} ->
+                %% The retained report itself must authorize C's heal.
+                %% A later planner run could otherwise hide a discarded report.
+                ?assertMatch([{_, _, {_, running}}],
+                             rpc:call(C, mnesia, dirty_read, [ekka_autoheal_deferred, {receipt, A}])),
+                ok = rpc:call(A, meck, expect, [ekka_mnesia, running_nodes, fun() -> Nodes end]),
+                [ok = rpc:call(N, meck, expect, [ekka_mnesia, cluster_view, complete_view(N, Nodes)])
+                 || N <- Nodes],
+                Worker ! release
+            after 5000 -> ct:fail(minority_not_healed)
+            end,
+            expect_heals([A])
+        end).
+
+t_deferred_wait_retries_disk_writes(_Config) ->
+    Tab = ekka_autoheal_deferred,
+    Setup = fun([A, B, C]) ->
+        %% The table already exists on another coordinator. C must add its local copy.
+        {atomic, ok} = rpc:call(B, mnesia, create_table, [Tab, [
+            {disc_copies, [B]}, {local_content, true}, {attributes, [owner, waits]}
+        ]]),
+        {atomic, ok} = rpc:call(B, mnesia, change_table_access_mode, [Tab, read_only]),
+        watch_recovery_logs(C, error),
+        ok = rpc:call(A, application, load, [{application, emqx, [{vsn, "1"}, {modules, []}]}]),
+        Test = self(),
+        ok = rpc:call(A, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {heal_called, node()},
+            {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
+        end])
+    end,
+    with_reported_heal([ah_disk1, ah_disk2, ah_disk3], fun complete_view/2, 2, Setup,
+        fun([A, B, C]) ->
+            expect_heal_calls([C, A]),
+            receive {autoheal_log, "Could not persist deferred " ++ _, _} -> ok
+            after 5000 -> ct:fail(expected_write_failure)
+            end,
+            %% Synchronize with the monitor after its failed write.
+            [] = rpc:call(C, ekka_node_monitor, partitions, []),
+            {_, [B]} = rpc:call(C, ekka_autoheal, planning_view, []),
+            {atomic, ok} = rpc:call(B, mnesia, change_table_access_mode, [Tab, read_write]),
+            ok = wait_until(fun() ->
+                case rpc:call(C, mnesia, dirty_read, [Tab, C]) of
+                    [{Tab, C, Waits}] -> maps:values(Waits) =:= [{A, eaddrinuse, [B]}];
+                    _ -> false
+                end
+            end, 200),
+            [] = rpc:call(B, mnesia, dirty_read, [Tab, C]),
+            {atomic, ok} = rpc:call(C, mnesia, change_table_access_mode, [Tab, read_only]),
+            ok = rpc:call(A, application, start, [emqx]),
+            assert_no_heal_work(4500),
+            {_, [B]} = rpc:call(C, ekka_autoheal, planning_view, []),
+            {atomic, ok} = rpc:call(C, mnesia, change_table_access_mode, [Tab, read_write]),
+            expect_heals([B]),
+            [] = rpc:call(C, mnesia, dirty_read, [Tab, C])
+        end).
+
+check_reporter_resume(Names, ReportCount, App, Details) ->
+    Test = self(),
+    Setup = fun(Nodes) ->
+        Peer = lists:nth(ReportCount - 1, Nodes),
+        Status = case Details of
+            #{} ->
+                Pid = rpc:call(Peer, erlang, spawn, [fun() -> receive finish -> ok end end]),
+                Test ! {retry_worker, Pid},
+                Details#{worker => Pid};
+            Legacy -> Legacy
+        end,
+        ok = rpc:call(Peer, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {heal_called, node()},
+            {error, {application_restart_failed, {listener_start_retrying, Status}}}
+        end]),
+        ok = rpc:call(Peer, application, load, [{application, App, [{vsn, "1"}, {modules, []}]}])
+    end,
+    with_reported_heal(Names, fun complete_view/2, ReportCount, Setup,
+                       fun([A, B, C]) ->
+                           {Waiting, Coordinator, Remaining} = case ReportCount of
+                               2 -> {A, C, [B]};
+                               3 -> {B, A, [A, C]}
+                           end,
+                           expect_heal_calls([C, Waiting]),
+                           assert_no_heal_work(2500),
+                           {_, Held} = rpc:call(Coordinator, ekka_autoheal, planning_view, []),
+                           ?assertEqual(lists:sort(Remaining), Held),
+                           report_partitions(Coordinator, Remaining),
+                           %% The leader may receive a duplicate even when a peer owns the wait.
+                           ok = rpc:call(A, ekka_autoheal, accept_retained_reports, [Remaining]),
+                           assert_no_heal_work(2500),
+                           case Details of
+                               #{} -> ok;
+                               _ ->
+                                   ok = rpc:call(B, meck, new, [ekka_autoheal, [passthrough, no_link]]),
+                                   ok = rpc:call(B, meck, expect, [ekka_autoheal, deliver_report,
+                                       fun(Owner, Ticket, Action) ->
+                                           Test ! target_needs_upgrade,
+                                           erlang:raise(error, undef, [{ekka_autoheal, deliver_report,
+                                               [Owner, Ticket, Action], []}])
+                                       end])
+                           end,
+                           ok = rpc:call(Waiting, application, start, [App]),
+                           case Details of
+                               #{} ->
+                                   assert_no_heal_work(2500),
+                                   receive {retry_worker, Pid} -> Pid ! finish end;
+                               _ ->
+                                   receive target_needs_upgrade -> ok after 10000 -> error(no_delivery) end,
+                                   assert_no_heal_work(2500),
+                                   {_, Remaining} = rpc:call(Coordinator, ekka_autoheal, planning_view, []),
+                                   ok = rpc:call(B, meck, unload, [ekka_autoheal])
+                           end,
+                           expect_heals(Remaining)
+                       end).
+
 t_late_plan_uses_normal_heal(_Config) ->
+    %% A node from before planning_view/0 contributes its ordinary Mnesia view.
+    Setup = fun([_, N2, _]) ->
+        ok = rpc:call(N2, meck, new, [ekka_autoheal, [passthrough, no_link]]),
+        ok = rpc:call(N2, meck, expect, [ekka_autoheal, planning_view, fun() ->
+            erlang:raise(error, undef, [{ekka_autoheal, planning_view, [], []}])
+        end])
+    end,
     with_reported_heal([ah_late1, ah_late2, ah_late3], fun late_view/2, 2,
-                       fun(_Nodes) -> ok end,
+                       Setup,
                        fun([_N1, N2, N3]) ->
                            expect_heals([N3, N2])
                        end).
