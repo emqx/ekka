@@ -109,12 +109,13 @@ t_confirm_retries_until_leader_ekka_available(_Config) ->
     %% The confirmation must wait for the retry timer, not fire immediately.
     ?assert(erlang:monotonic_time(millisecond) - FirstConfirm >= 2000),
     receive
-        {autoheal_msg, {report_partition, Node}} ->
+        {autoheal_msg, {report_partition, Node, _}} ->
             ?assertEqual(node(), Node)
     after 2000 -> ct:fail(no_report_after_leader_recovery)
     end,
-    receive {is_running, _, ekka, _} -> ct:fail(confirm_after_report)
-    after 4000 -> ok
+    %% The reporter keeps confirming until its own partition view clears.
+    receive {is_running, _, ekka, true} -> ok
+    after 4000 -> ct:fail(no_reconfirmation_after_report)
     end.
 
 t_confirm_skipped_when_autoheal_disabled(_Config) ->
@@ -125,7 +126,7 @@ t_confirm_skipped_when_autoheal_disabled(_Config) ->
     after 4000 -> ok
     end,
     receive
-        {autoheal_msg, {report_partition, _}} -> ct:fail(reported_despite_autoheal_disabled)
+        {autoheal_msg, {report_partition, _, _}} -> ct:fail(reported_despite_autoheal_disabled)
     after 0 -> ok
     end.
 
@@ -137,7 +138,7 @@ t_confirm_retry_stops_when_partition_cleared(_Config) ->
     ok = wait_until(fun() -> ekka_node_monitor:partitions() =:= [] end, 50),
     ok = set_mocks(#{leader_up => true}),
     receive
-        {autoheal_msg, {report_partition, _}} -> ct:fail(report_after_partition_cleared)
+        {autoheal_msg, {report_partition, _, _}} -> ct:fail(report_after_partition_cleared)
     after 4000 -> ok
     end,
     receive {is_running, _, ekka, _} -> ct:fail(confirm_after_partition_cleared)
@@ -151,7 +152,7 @@ t_confirm_retry_stops_when_autoheal_disabled(_Config) ->
     ok = application:set_env(ekka, cluster_autoheal, false),
     ok = set_mocks(#{leader_up => true}),
     receive
-        {autoheal_msg, {report_partition, _}} -> ct:fail(report_after_autoheal_disabled)
+        {autoheal_msg, {report_partition, _, _}} -> ct:fail(report_after_autoheal_disabled)
     after 4000 -> ok
     end,
     receive {is_running, _, ekka, _} -> ct:fail(confirm_after_autoheal_disabled)
@@ -164,7 +165,7 @@ t_confirm_retry_uses_current_leader(_Config) ->
     receive {is_running, _, ekka, false} -> ok after 5000 -> ct:fail(no_first_confirm) end,
     ok = set_mocks(#{leader => node(), leader_up => true}),
     receive
-        {autoheal_msg, {report_partition, Node}} ->
+        {autoheal_msg, {report_partition, Node, _}} ->
             ?assertEqual(node(), Node)
     after 6000 -> ct:fail(no_report_to_new_leader)
     end.
@@ -176,12 +177,12 @@ t_confirm_retry_coalesced(_Config) ->
     ok = wait_for_confirm_calls(2, 6000),
     ok = set_mocks(#{leader_up => true}),
     receive
-        {autoheal_msg, {report_partition, Node}} ->
+        {autoheal_msg, {report_partition, Node, _}} ->
             ?assertEqual(node(), Node)
     after 6000 -> ct:fail(no_report)
     end,
     receive
-        {autoheal_msg, {report_partition, _}} -> ct:fail(duplicate_report)
+        {autoheal_msg, {report_partition, _, _}} -> ct:fail(duplicate_report)
     after 2000 -> ok
     end.
 
@@ -199,10 +200,10 @@ t_confirm_ignores_queued_retry_after_report(_Config) ->
     after
         ok = sys:resume(ekka_node_monitor)
     end,
-    receive {autoheal_msg, {report_partition, _}} -> ok after 2000 -> ct:fail(no_report) end,
+    receive {autoheal_msg, {report_partition, _, _}} -> ok after 2000 -> ct:fail(no_report) end,
     %% Drain any second report already cast to the monitor itself.
     _ = ekka_node_monitor:partitions(),
-    receive {autoheal_msg, {report_partition, _}} -> ct:fail(duplicate_report)
+    receive {autoheal_msg, {report_partition, _, _}} -> ct:fail(duplicate_report)
     after 0 -> ok
     end.
 
