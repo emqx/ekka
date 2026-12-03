@@ -41,7 +41,7 @@
         , coordinator/1
         ]).
 
--export([is_all_alive/0]).
+-export([is_converged/0, is_all_alive/0, all_alive/0, unreachable_members/0]).
 
 %% Monitor API
 -export([monitor/3]).
@@ -121,25 +121,46 @@ members() ->
 members(Status) ->
     [M || M = #member{status = St} <- members(), St =:= Status].
 
-%% Get leader node of the members
+%% Get leader node of the members. Incomplete members are ignored while their
+%% identity is being fetched; the local node is the fallback until one is known.
 -spec(leader() -> node()).
 leader() ->
-    Member = oldest(members()), Member#member.node.
+    case oldest_known(members()) of
+        undefined -> node();
+        Member -> Member#member.node
+    end.
 
 %% Get coordinator node from all the alive members
--spec(coordinator() -> node()).
+-spec(coordinator() -> node() | undefined).
 coordinator() ->
-    Member = oldest(members(up)), Member#member.node.
+    node_of(oldest_known(members(up))).
 
 %% Get Coordinator from nodes
--spec(coordinator(list(node())) -> node()).
+-spec(coordinator(list(node())) -> node() | undefined).
 coordinator(Nodes) ->
-    Member = oldest([M || M <- [lookup_member(N) || N <- Nodes], M =/= false]),
-    Member#member.node.
+    Known = [M || Node <- Nodes,
+                  M <- [lookup_member(Node)],
+                  M =/= false,
+                  is_known(M)],
+    node_of(oldest(Known)).
+
+node_of(#member{node = Node}) -> Node;
+node_of(undefined) -> undefined.
 
 %% Get oldest member.
+oldest([]) ->
+    undefined;
 oldest(Members) ->
     hd(lists:sort(fun compare/2, Members)).
+
+oldest_known(Members) ->
+    case [M || M <- Members, is_known(M)] of
+        [] -> undefined;
+        Known -> oldest(Known)
+    end.
+
+is_known(#member{guid = Guid, hash = Hash}) ->
+    Guid =/= undefined andalso Hash =/= undefined.
 
 %% @private
 compare(M1, M2) ->
@@ -153,9 +174,36 @@ nodelist() ->
 nodelist(Status) ->
     [Node || #member{node = Node} <- members(Status)].
 
+-spec(is_converged() -> boolean()).
+is_converged() ->
+    try
+        Members = ekka_mnesia:cluster_nodes(all),
+        lists:all(fun(Node) -> is_converged_member(Node) end, Members)
+    catch
+        _:_ -> false
+    end.
+
+is_converged_member(Node) ->
+    case lookup_member(Node) of
+        false -> false;
+        Member -> is_known(Member)
+    end.
+
 -spec(is_all_alive() -> boolean()).
 is_all_alive() ->
-    length(ekka_mnesia:cluster_nodes(all) -- [node() | nodes()]) == 0.
+    all_alive() =:= true.
+
+%% @doc Return the schema members that are not currently connected.
+-spec(all_alive() -> true | {false, [node()]}).
+all_alive() ->
+    case unreachable_members() of
+        [] -> true;
+        Missing -> {false, Missing}
+    end.
+
+-spec(unreachable_members() -> [node()]).
+unreachable_members() ->
+    ekka_mnesia:cluster_nodes(all) -- [node() | nodes()].
 
 -spec(monitor(event_type(), pid() | function(), boolean()) -> ok).
 monitor(Type, PidOrFun, OnOff) ->
@@ -271,11 +319,7 @@ handle_cast({node_up, Node}, State) ->
     ?LOG(info, "Node ~s up", [Node]),
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
-            Member = case lookup(Node) of
-                       [M] -> M#member{status = up};
-                       []  -> #member{node = Node, status = up}
-                     end,
-            insert(Member#member{mnesia = ekka_mnesia:cluster_status(Node)});
+            update_member(Node, up, ekka_mnesia:cluster_status(Node));
         false -> ignore
     end,
     notify({node, up, Node}, State),
@@ -295,10 +339,9 @@ handle_cast({node_down, Node}, State) ->
 
 handle_cast({joining, Node}, State) ->
     ?LOG(info, "Node ~s joining", [Node]),
-    insert(case lookup(Node) of
-               [Member] -> Member#member{status = joining};
-               []       -> #member{node = Node, status = joining}
-           end),
+    Member = member_or_placeholder(Node),
+    insert(Member#member{status = joining}),
+    maybe_ping(Member, Node),
     notify({node, joining, Node}, State),
     {noreply, State};
 
@@ -334,12 +377,7 @@ handle_cast({leaving, Node}, State) ->
 
 handle_cast({mnesia_up, Node}, State) ->
     ?LOG(info, "Mnesia ~s up", [Node]),
-    insert(case lookup(Node) of
-               [Member] ->
-                   Member#member{status = up, mnesia = running};
-               [] ->
-                   #member{node = Node, status = up, mnesia = running}
-           end),
+    update_member(Node, up, running),
     spawn(?MODULE, pong, [Node, local_member()]),
     notify({mnesia, up, Node}, State),
     {noreply, State};
@@ -389,6 +427,25 @@ code_change(_OldVsn, State, _Extra) ->
 
 lookup(Node) ->
     ets:lookup(membership, Node).
+
+member_or_placeholder(Node) ->
+    case lookup(Node) of
+        [Member] -> Member;
+        [] -> #member{node = Node}
+    end.
+
+update_member(Node, Status, Mnesia) ->
+    Member = member_or_placeholder(Node),
+    insert(Member#member{status = Status, mnesia = Mnesia}),
+    maybe_ping(Member, Node).
+
+%% A member restored from the old code, or announced before its identity was
+%% exchanged, is refreshed with a ping instead of being used for ordering.
+maybe_ping(Member, Node) ->
+    case is_known(Member) of
+        true -> ok;
+        false -> spawn(?MODULE, ping, [Node, local_member()])
+    end.
 
 insert(Member) ->
     ets:insert(membership, Member#member{ltime = erlang:timestamp()}).

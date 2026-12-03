@@ -75,6 +75,41 @@ t_announce(_) ->
 t_leader(_) ->
     ?assertEqual(node(), ekka_membership:leader()).
 
+t_leader_ignores_incomplete_member(_) ->
+    Incomplete = #member{node = 'n0@127.0.0.1',
+                         guid = undefined,
+                         hash = undefined,
+                         status = up,
+                         mnesia = running},
+    ok = ekka_membership:pong(node(), Incomplete),
+    ok = timer:sleep(100),
+    ?assertEqual(node(), ekka_membership:leader()),
+    ?assertEqual(undefined, ekka_membership:coordinator(['n0@127.0.0.1'])).
+
+t_node_up_preserves_lock_ring(_) ->
+    ok = meck:expect(ekka_mnesia, is_node_in_cluster, fun(_) -> true end),
+    ok = ekka_membership:node_up('n9@127.0.0.1'),
+    ok = timer:sleep(200),
+    ?assert(lists:keymember('n9@127.0.0.1', #member.node, ekka_membership:ring(up))),
+    ?assertEqual(undefined, ekka_membership:coordinator(['n9@127.0.0.1'])).
+
+t_is_converged(_) ->
+    Incomplete = #member{node = 'n0@127.0.0.1',
+                         guid = undefined,
+                         hash = undefined,
+                         status = up,
+                         mnesia = running},
+    ok = ekka_membership:pong(node(), Incomplete),
+    ok = timer:sleep(100),
+    ok = meck:expect(ekka_mnesia, cluster_nodes,
+                     fun(all) -> [node(), 'n0@127.0.0.1'] end),
+    ?assertNot(ekka_membership:is_converged()),
+    ok = meck:expect(ekka_mnesia, cluster_nodes,
+                     fun(all) -> [node(), 'n9@127.0.0.1'] end),
+    ?assertNot(ekka_membership:is_converged()),
+    ok = meck:expect(ekka_mnesia, cluster_nodes, fun(all) -> [node()] end),
+    ?assert(ekka_membership:is_converged()).
+
 t_is_all_alive(_) ->
     ?assert(ekka_membership:is_all_alive()).
 

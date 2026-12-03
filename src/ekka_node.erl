@@ -39,7 +39,7 @@ is_running(App) ->
 %% @doc Is the application running?
 -spec(is_running(node(), atom()) -> boolean()).
 is_running(Node, App) ->
-    is_running(Node, App, infinity).
+    is_running(Node, App, 5000).
 
 %% @doc Is the application running (with an explicit call timeout)?
 -spec(is_running(node(), atom(), timeout()) -> boolean()).
