@@ -252,8 +252,7 @@ plan_after_view(SplitView, Reports, Delay, Autoheal) ->
         Leader when Leader =:= node() ->
             plan_heal(SplitView, Reports, Delay, Autoheal);
         Leader ->
-            forward_reports(Leader, Reports),
-            Autoheal
+            forward_reports(Leader, Reports, Autoheal)
     end.
 
 %% A complete membership view hides the route divergence that the retained reports are
@@ -285,8 +284,7 @@ resume_after_heal(Autoheal) ->
                          [Pending]),
                     schedule_planner(0, Autoheal);
                 Leader ->
-                    forward_reports(Leader, take_pending()),
-                    cancel_planner(Autoheal)
+                    forward_reports(Leader, take_pending(), cancel_planner(Autoheal))
             end
     end.
 
@@ -298,12 +296,14 @@ recheck_after_peer_heal(B, Autoheal) ->
             retain_reports(Other),
             resume_after_heal(Autoheal);
         _ ->
-            case ekka_membership:leader() of
-                Leader when Leader =/= A, Other =/= [] -> forward_reports(Leader, Other);
-                _ -> retain_reports(Other)
+            Autoheal1 = case ekka_membership:leader() of
+                Leader when Leader =/= A, Other =/= [] -> forward_reports(Leader, Other, Autoheal);
+                _ ->
+                    retain_reports(Other),
+                    Autoheal
             end,
             erlang:put(?RECHECK_REPORTS_KEY, {Repeated, undefined}),
-            schedule_planner(0, Autoheal)
+            schedule_planner(0, Autoheal1)
     end.
 
 plan_after_recheck(SplitView, Pending, Delay, Autoheal, undefined) ->
@@ -322,10 +322,9 @@ plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _}) ->
             ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because ~p is leader. "
                  "Partition reports from ~0p, split view: ~0p", [node(), Leader, Reports, SplitView]),
             case Pending of
-                [] -> ok;
-                _ -> forward_reports(Leader, Pending)
-            end,
-            Autoheal
+                [] -> Autoheal;
+                _ -> forward_reports(Leader, Pending, Autoheal)
+            end
     end.
 
 log_planner_wait(Reason) ->
@@ -344,22 +343,26 @@ log_planner_wait(Reason) ->
             end
     end.
 
-forward_reports(Leader, Reports) ->
+forward_reports(Leader, Reports, Autoheal = #autoheal{delay = Delay}) ->
     ?LOG(info, "Forwarding retained partition reports ~p to the leader ~s", [Reports, Leader]),
     case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports], 5000) of
         ok ->
-            ok;
+            Autoheal;
+        {error, monitor_not_ready} ->
+            retain_reports(Reports),
+            schedule_planner(max(1000, Delay), Autoheal);
         {badrpc, {'EXIT', {undef, [{?MODULE, accept_retained_reports, _, _} | _]}}} ->
             lists:foreach(fun(Node) ->
                 ekka_node_monitor:cast(Leader, {report_partition, Node})
-            end, Reports);
+            end, Reports),
+            Autoheal;
         Error ->
-            ?LOG(warning, "Could not confirm delivery of retained reports to ~s: ~p", [Leader, Error])
+            ?LOG(warning, "Could not confirm delivery of retained reports to ~s: ~p", [Leader, Error]),
+            Autoheal
     end.
 
 accept_retained_reports(Reports) when is_list(Reports) ->
-    ekka_node_monitor ! {autoheal, {retained_reports, Reports}},
-    ok.
+    send_to_monitor({retained_reports, Reports}).
 
 heal_reported_nodes([], _Delay, Autoheal) ->
     Autoheal;
@@ -442,9 +445,16 @@ handoff_coordinator([], _Peers, _Delay) ->
     {error, no_handoff_peer};
 handoff_coordinator([Peer | Rest], Peers, Delay) ->
     ?LOG(info, "Requesting the restart of this node on ~s after healing ~p", [Peer, Peers]),
-    case request_handoff(Peer, [node()], [?REPORTED_HEAL | Peers], Delay, ?HEAL_ATTEMPTS) of
+    Args = [[node()], [?REPORTED_HEAL | Peers], Delay, ?HEAL_ATTEMPTS],
+    case request_handoff(Peer, Args, ?HEAL_ATTEMPTS) of
         ok ->
             ?LOG(info, "Handoff request for this node's restart was sent to ~s", [Peer]);
+        monitor_not_ready ->
+            %% Only the handoff worker waits. Try the other healed peers as well.
+            timer:sleep(1000),
+            StillRunning = ekka_mnesia:running_nodes(),
+            Candidates = [N || N <- Rest ++ [Peer], lists:member(N, StillRunning)],
+            handoff_coordinator(Candidates, Peers, Delay);
         unavailable ->
             handoff_coordinator(Rest, Peers, Delay);
         {error, _} = Error ->
@@ -452,10 +462,22 @@ handoff_coordinator([Peer | Rest], Peers, Delay) ->
     end.
 
 request_handoff(Coordinator, Targets, Excluded, Delay, Attempts) ->
-    case rpc:call(Coordinator, ?MODULE, continue_heal,
-                  [Targets, Excluded, Delay, Attempts], 5000) of
+    case request_handoff(Coordinator, [Targets, Excluded, Delay, Attempts], ?HEAL_ATTEMPTS) of
+        monitor_not_ready -> unavailable;
+        Result -> Result
+    end.
+
+request_handoff(Coordinator, [Targets | _] = Args, Tries) ->
+    case rpc:call(Coordinator, ?MODULE, continue_heal, Args, 5000) of
         ok ->
             ok;
+        {error, monitor_not_ready} when Tries > 1 ->
+            %% The peer acknowledged its heal before its Ekka supervisor started.
+            %% It explicitly declined the handoff, so resending is safe.
+            timer:sleep(1000),
+            request_handoff(Coordinator, Args, Tries - 1);
+        {error, monitor_not_ready} ->
+            monitor_not_ready;
         {badrpc, {'EXIT', {undef, [{?MODULE, continue_heal, _, _} | _]}}} ->
             ?LOG(warning, "Node ~s does not support autoheal handoff", [Coordinator]),
             unavailable;
@@ -621,9 +643,29 @@ heal_nodes(Nodes, Excluded, Delay, Attempts) ->
     heal_nodes(Nodes, Excluded, Delay, Attempts, undefined).
 
 heal_nodes(Nodes, Excluded, Delay, Attempts, RecoveryTarget) ->
-    Results = [{Node, heal_node(Node)} || Node <- Nodes],
+    Results = case lists:member(?REPORTED_HEAL, Excluded) of
+        true -> heal_reporters(Nodes, []);
+        false -> [{Node, heal_node(Node)} || Node <- Nodes]
+    end,
     settle_heal_results(Results, Excluded, Delay, Attempts, RecoveryTarget).
 
+heal_reporters([], Results) ->
+    lists:reverse(Results);
+heal_reporters([Node | Rest], Results) ->
+    Result = heal_node(Node),
+    Next = [{Node, Result} | Results],
+    case Result of
+        ok -> heal_reporters(Rest, Next);
+        %% A refused admission has not stopped this broker.
+        {error, {guard_refused, _}} -> heal_reporters(Rest, Next);
+        _ ->
+            ?LOG(warning, "Stopping the reported-node heal after ~p returned ~p; remaining: ~p",
+                 [Node, Result, Rest]),
+            {error, {reported_heal_stopped, lists:reverse(Next), Rest}}
+    end.
+
+settle_heal_results({error, _} = Stopped, _Excluded, _Delay, _Attempts, _RecoveryTarget) ->
+    Stopped;
 settle_heal_results([{C, {error, {application_restart_failed, {listener_retry_failed, _}}} = Error}],
                     _Excluded, _Delay, _Attempts, C) ->
     {error, {single_stopped_target, C, Error}};
@@ -684,8 +726,15 @@ dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget) 
     end.
 
 continue_heal(Targets, Excluded, Delay, Attempts) ->
-    ekka_node_monitor ! {autoheal, {continue_heal, Targets, Excluded, Delay, Attempts}},
-    ok.
+    send_to_monitor({continue_heal, Targets, Excluded, Delay, Attempts}).
+
+send_to_monitor(Message) ->
+    case whereis(ekka_node_monitor) of
+        undefined -> {error, monitor_not_ready};
+        Monitor ->
+            Monitor ! {autoheal, Message},
+            ok
+    end.
 
 %% Only a refusal that happened before the membership change started and is known to be
 %% transient can be retried. Any other error means the change may have started or its
@@ -798,7 +847,11 @@ heal_node(Node) ->
     Result = rpc:call(Node, ekka_cluster, heal, [shutdown_and_reboot], 30000),
     case Result of
         ok ->
-            ?LOG(info, "Healed ~s for autoheal", [Node]),
+            ?LOG(info, "Membership recovery completed on ~s", [Node]),
+            ok;
+        %% Older brokers acknowledge the membership restart on their first listener retry.
+        {error, {application_restart_failed, {listener_start_retrying, _}}} ->
+            ?LOG(info, "Membership recovered on ~s; listener startup is retrying locally", [Node]),
             ok;
         {error, {guard_refused, Reason}} ->
             ?LOG(warning, "Heal ~s was refused: ~p", [Node, Reason]),

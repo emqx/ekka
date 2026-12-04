@@ -16,6 +16,7 @@
 
 -module(ekka_autoheal_SUITE).
 
+-include("ekka.hrl").
 -include_lib("snabbkaffe/include/test_macros.hrl").
 
 -compile(export_all).
@@ -101,6 +102,68 @@ t_data_plan_heals_retained_reporters(_Config) ->
                                error(no_coordinator_handoff)
                            end
                        end).
+
+t_legacy_listener_retry_continues_handoff(_Config) ->
+    Test = self(),
+    Setup = fun([_, B, _]) ->
+        ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {heal_called, node()},
+            {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
+        end])
+    end,
+    with_reported_heal([ah_old1, ah_old2, ah_old3], fun complete_view/2, 3, Setup,
+        fun([A, B, C]) -> expect_heals([C, B, C, A]) end).
+
+t_unconfirmed_reporter_stops_batch(_Config) ->
+    Test = self(),
+    Setup = fun([A, _, _]) ->
+        ok = rpc:call(A, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {heal_called, node()},
+            exit(unknown_heal_outcome)
+        end])
+    end,
+    with_reported_heal([ah_unc1, ah_unc2, ah_unc3], fun complete_view/2, 2, Setup,
+        fun([A, _, C]) -> expect_heals([C, A]) end).
+
+t_unknown_result_after_refusal_stops_reported_heal(_Config) ->
+    Test = self(),
+    with_heal_cluster([ah_mix1, ah_mix2, ah_mix3], fun complete_view/2, fun([A, B, C]) ->
+        mock_heal(A, Test, fun(1) -> {error, {guard_refused, busy}}; (_) -> ok end),
+        ok = rpc:call(B, meck, new, [ekka_cluster, [passthrough, no_link]]),
+        mock_heal(C, Test, fun(_) -> ok end),
+        %% Hold a fresh report on the worker so its failure is observable at the monitor.
+        watch_recovery_logs(C),
+        ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {unknown_target, self()},
+            receive release -> exit(unknown_heal_outcome) end
+        end]),
+        Marker = {ekka_autoheal, reported_heal},
+        ok = rpc:call(C, ekka_autoheal, continue_heal, [[A, B, C], [Marker], 10, 3]),
+        expect_heal_calls([A]),
+        Worker = receive {unknown_target, Pid} -> Pid after 5000 -> ct:fail(no_second_target) end,
+        report_partitions(C, [B]),
+        Worker ! release,
+        receive
+            {autoheal_log, "Autoheal on " ++ _,
+             [C, {reported_heal_stopped, [{A, {error, {guard_refused, busy}}},
+                                          {B, {badrpc, _}}], [C]}, [B]]} -> ok
+        after 5000 -> ct:fail(batch_failure_lost)
+        end,
+        ?assertEqual(1, rpc:call(A, meck, num_calls, [ekka_cluster, heal, 1])),
+        ?assertEqual(0, rpc:call(C, meck, num_calls, [ekka_cluster, heal, 1]))
+    end).
+
+t_handoff_retries_monitor_startup(_Config) ->
+    Setup = fun([_, _, C]) ->
+        ok = rpc:call(C, meck, new, [ekka_autoheal, [passthrough, no_link]]),
+        ok = rpc:call(C, meck, expect, [ekka_autoheal, continue_heal, 4,
+            meck:seq([{error, monitor_not_ready}, meck:passthrough()])])
+    end,
+    with_reported_heal([ah_boot1, ah_boot2, ah_boot3], fun complete_view/2, 3, Setup,
+        fun([A, B, C]) ->
+            expect_heals([C, B, C, A]),
+            ?assertEqual(2, rpc:call(C, meck, num_calls, [ekka_autoheal, continue_heal, '_']))
+        end).
 
 t_late_plan_uses_normal_heal(_Config) ->
     with_reported_heal([ah_late1, ah_late2, ah_late3], fun late_view/2, 2,
@@ -660,9 +723,21 @@ t_autoheal_fullsplit(_Config) ->
         ok = rpc:call(N2, ekka, join, [N1]),
         ok = rpc:call(N3, ekka, join, [N1]),
         ok = rpc:call(N4, ekka, join, [N1]),
+        %% Join starts membership discovery asynchronously. Let every node learn
+        %% the same member GUIDs before cutting the links used by ping/pong.
+        Members = lists:sort([begin
+            #member{guid = Guid} = rpc:call(N, ekka_membership, local_member, []),
+            {N, Guid}
+        end || N <- Nodes]),
+        ok = wait_until(fun() ->
+            lists:all(fun(N) ->
+                View = rpc:call(N, ekka_membership, members, [up]),
+                Members =:= lists:sort([{M#member.node, M#member.guid} || M <- View])
+            end, Nodes)
+        end, 200),
         ?check_trace(
             begin
-                %% Simulate asymmetric netsplit
+                %% Disconnect every pair in the established cluster.
                 true = rpc:cast(N1, net_kernel, disconnect, [N2]),
                 true = rpc:cast(N1, net_kernel, disconnect, [N3]),
                 true = rpc:cast(N1, net_kernel, disconnect, [N4]),
@@ -676,12 +751,7 @@ t_autoheal_fullsplit(_Config) ->
                 [[N2], [N1,N3,N4]] = [rpc:call(N2, ekka, info, [I]) || I <- NodesInfo],
                 [[N3], [N1,N2,N4]] = [rpc:call(N3, ekka, info, [I]) || I <- NodesInfo],
                 [[N4], [N1,N2,N3]] = [rpc:call(N4, ekka, info, [I]) || I <- NodesInfo],
-                %% Wait for autoheal
-                ok = timer:sleep(12000),
-                Nodes = rpc:call(N1, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N2, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N3, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N4, ekka, info, [running_nodes]),
+                ok = wait_until(fun() -> joined(Nodes) end, 240),
                 rpc:call(N1, ekka, leave, []),
                 rpc:call(N2, ekka, leave, []),
                 rpc:call(N3, ekka, leave, []),

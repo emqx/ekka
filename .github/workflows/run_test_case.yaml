@@ -13,8 +13,12 @@ jobs:
 
         steps:
         - uses: actions/checkout@v4
+          with:
+            fetch-depth: 0 # Rolling upgrade tests compile the baseline from its release tag.
         - name: Run tests
           run: |
+            # The job container reads the host-owned checkout for the rolling-upgrade baseline.
+            git config --global --add safe.directory "$PWD"
             make eunit
             make ct
             make cover
