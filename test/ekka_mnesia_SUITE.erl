@@ -53,6 +53,27 @@ t_membership_guard(_) ->
         application:unset_env(ekka, {callback, membership_guard})
     end.
 
+t_start_guard(_) ->
+    StartReject = fun(Node, Targets, _) -> {error, {start_busy, Node, Targets}} end,
+    JoinReject = fun(Node, Targets, _) -> {error, {join_busy, Node, Targets}} end,
+    ok = ekka:callback(membership_start_guard, StartReject),
+    ok = ekka:callback(membership_guard, JoinReject),
+    Local = node(),
+    Peer = 'peer@localhost',
+    try
+        ?assertEqual({error, {guard_refused, {start_busy, Local, []}}}, ekka_mnesia:start()),
+        ?assertEqual({error, {start_busy, Local, []}}, ekka_mnesia:ensure_started()),
+        ?assertEqual({error, {start_busy, Local, []}}, ekka_mnesia:restart(fun() -> ok end)),
+        ?assertEqual({error, {guard_refused, {start_busy, Local, []}}},
+                     ekka_cluster:heal(shutdown_and_reboot)),
+        ?assertEqual({error, {join_busy, Local, [Peer]}}, ekka_mnesia:join_cluster(Peer)),
+        ?assert(is_pid(whereis(ekka_sup))),
+        ?assertEqual(yes, mnesia:system_info(is_running))
+    after
+        application:unset_env(ekka, {callback, membership_start_guard}),
+        application:unset_env(ekka, {callback, membership_guard})
+    end.
+
 t_data_dir(_) ->
     ekka_mnesia:data_dir().
 

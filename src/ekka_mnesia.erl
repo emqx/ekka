@@ -76,7 +76,7 @@
 %% application start can be retried.
 -spec(start() -> ok | {error, term()}).
 start() ->
-    guarded_refusal(node(), [], fun start_mnesia/0).
+    guarded_refusal(membership_start_guard, node(), [], fun start_mnesia/0).
 
 -spec(start_for_application() -> ok | {error, term()}).
 start_for_application() ->
@@ -114,24 +114,22 @@ data_dir() -> mnesia:system_info(directory).
 %% @doc Ensure mnesia started
 -spec(ensure_started() -> ok | {error, any()}).
 ensure_started() ->
-    guarded(node(), [], fun start_and_wait/0).
+    guarded(membership_start_guard, node(), [], fun start_and_wait/0, fun(Reason) -> {error, Reason} end).
 
 restart(Prepare) ->
-    guarded(node(), [], fun() ->
-        ensure_ok(Prepare()),
-        ensure_ok(ensure_stopped()),
-        start_and_wait()
-    end).
+    guarded(membership_start_guard, node(), [], fun() -> restart_mnesia(Prepare) end,
+            fun(Reason) -> {error, Reason} end).
 
 %% Restart mnesia for a membership change. A guard refusal happened before the local
 %% application was stopped, so it is reported as {error, {guard_refused, Reason}} and can
 %% be retried; an error after the stop/start started keeps its own shape.
 restart_membership(Prepare) ->
-    guarded_refusal(node(), [], fun() ->
-        ensure_ok(Prepare()),
-        ensure_ok(ensure_stopped()),
-        start_and_wait()
-    end).
+    guarded_refusal(membership_start_guard, node(), [], fun() -> restart_mnesia(Prepare) end).
+
+restart_mnesia(Prepare) ->
+    ensure_ok(Prepare()),
+    ensure_ok(ensure_stopped()),
+    start_and_wait().
 
 start_and_wait() ->
     ok = mnesia:start(), wait_for(start).
@@ -241,14 +239,17 @@ guarded_join(Node, Prepare, Joined) ->
 %% {error, Reason} without changing anything.
 -spec guarded(node(), [node()], fun(() -> T)) -> T | {error, term()}.
 guarded(Node, Targets, Action) ->
-    guarded(Node, Targets, Action, fun(Reason) -> {error, Reason} end).
+    guarded(membership_guard, Node, Targets, Action, fun(Reason) -> {error, Reason} end).
 
 %% Same as guarded/3, but a refusal is reported as {error, {guard_refused, Reason}} so the
 %% caller can tell it apart from an error returned by the action.
 -spec guarded_refusal(node(), [node()], fun(() -> T)) -> T | {error, term()}.
 guarded_refusal(Node, Targets, Action) ->
+    guarded_refusal(membership_guard, Node, Targets, Action).
+
+guarded_refusal(Callback, Node, Targets, Action) ->
     Refusal = make_ref(),
-    try guarded(Node, Targets, Action, fun(Reason) -> {Refusal, Reason} end) of
+    try guarded(Callback, Node, Targets, Action, fun(Reason) -> {Refusal, Reason} end) of
         {Refusal, Reason} -> {error, {guard_refused, Reason}};
         {error, {guard_refused, _} = Reason} -> {error, {membership_action_failed, Reason}};
         Result -> Result
@@ -257,8 +258,8 @@ guarded_refusal(Node, Targets, Action) ->
         throw:{error, {guard_refused, _} = Reason} -> {error, {membership_action_failed, Reason}}
     end.
 
-guarded(Node, Targets, Action, OnRefusal) ->
-    case ekka:callback(membership_guard) of
+guarded(Callback, Node, Targets, Action, OnRefusal) ->
+    case membership_guard(Callback) of
         {ok, Guard} ->
             %% A synchronous guard may execute the action in another local worker.
             Marker = ets:new(membership_action, [public]),
@@ -277,6 +278,14 @@ guarded(Node, Targets, Action, OnRefusal) ->
             Action()
     end.
 
+membership_guard(membership_start_guard) ->
+    case ekka:callback(membership_start_guard) of
+        undefined -> ekka:callback(membership_guard);
+        Guard -> Guard
+    end;
+membership_guard(membership_guard) ->
+    ekka:callback(membership_guard).
+
 %% A refusal is transient when the membership change is currently blocked and the same
 %% operation can be attempted again. Any other refusal is reported to the caller without
 %% retrying.
@@ -288,16 +297,22 @@ transient_refusal(cluster_view_unavailable) -> true;
 transient_refusal(cluster_lock_unavailable) -> true;
 transient_refusal(_) -> false.
 
-%% A refusal means the membership change did not even start. It is expected while another
-%% membership change or a cleanup holds the cleanup lock for the node, or while the cluster
-%% membership cannot be confirmed.
+%% A refusal means the membership change did not even start. A transient refusal is
+%% expected while another membership change or a cleanup holds the cleanup lock for the
+%% node, or while the cluster membership cannot be confirmed.
 report_rejection(Node, Reason) ->
-    ?LOG(warning, "Membership change for ~p was refused by the membership guard: ~p. "
-                  "Nothing was changed. This is expected while another membership change or "
-                  "a cleanup holds the cleanup lock for that node, or while the cluster "
-                  "membership cannot be confirmed; retry once that operation completes. "
-                  "Cleanup lock holders on ~p: ~p (pid and node).",
-         [Node, Reason, node(), lock_holders(Node)]).
+    case transient_refusal(Reason) of
+        true ->
+            ?LOG(warning, "Membership change for ~p was refused by the membership guard: ~p. "
+                          "Nothing was changed. This is expected while another membership change or "
+                          "a cleanup holds the cleanup lock for that node, or while the cluster "
+                          "membership cannot be confirmed; retry once that operation completes. "
+                          "Cleanup lock holders on ~p: ~p (pid and node).",
+                 [Node, Reason, node(), lock_holders(Node)]);
+        false ->
+            ?LOG(error, "Membership change for ~p was refused by the membership guard: ~p. "
+                        "Nothing was changed.", [Node, Reason])
+    end.
 
 %% Diagnostic only: holders of the cleanup lock for Node registered on this node. The lock
 %% is shared with the upper-layer route cleanup and is not necessarily held here.
