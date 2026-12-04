@@ -16,6 +16,7 @@
 
 -module(ekka_autoheal_SUITE).
 
+-include("ekka.hrl").
 -include_lib("snabbkaffe/include/test_macros.hrl").
 
 -compile(export_all).
@@ -722,9 +723,21 @@ t_autoheal_fullsplit(_Config) ->
         ok = rpc:call(N2, ekka, join, [N1]),
         ok = rpc:call(N3, ekka, join, [N1]),
         ok = rpc:call(N4, ekka, join, [N1]),
+        %% Join starts membership discovery asynchronously. Let every node learn
+        %% the same member GUIDs before cutting the links used by ping/pong.
+        Members = lists:sort([begin
+            #member{guid = Guid} = rpc:call(N, ekka_membership, local_member, []),
+            {N, Guid}
+        end || N <- Nodes]),
+        ok = wait_until(fun() ->
+            lists:all(fun(N) ->
+                View = rpc:call(N, ekka_membership, members, [up]),
+                Members =:= lists:sort([{M#member.node, M#member.guid} || M <- View])
+            end, Nodes)
+        end, 200),
         ?check_trace(
             begin
-                %% Simulate asymmetric netsplit
+                %% Disconnect every pair in the established cluster.
                 true = rpc:cast(N1, net_kernel, disconnect, [N2]),
                 true = rpc:cast(N1, net_kernel, disconnect, [N3]),
                 true = rpc:cast(N1, net_kernel, disconnect, [N4]),
@@ -738,12 +751,7 @@ t_autoheal_fullsplit(_Config) ->
                 [[N2], [N1,N3,N4]] = [rpc:call(N2, ekka, info, [I]) || I <- NodesInfo],
                 [[N3], [N1,N2,N4]] = [rpc:call(N3, ekka, info, [I]) || I <- NodesInfo],
                 [[N4], [N1,N2,N3]] = [rpc:call(N4, ekka, info, [I]) || I <- NodesInfo],
-                %% Wait for autoheal
-                ok = timer:sleep(12000),
-                Nodes = rpc:call(N1, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N2, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N3, ekka, info, [running_nodes]),
-                Nodes = rpc:call(N4, ekka, info, [running_nodes]),
+                ok = wait_until(fun() -> joined(Nodes) end, 240),
                 rpc:call(N1, ekka, leave, []),
                 rpc:call(N2, ekka, leave, []),
                 rpc:call(N3, ekka, leave, []),
