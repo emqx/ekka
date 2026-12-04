@@ -23,15 +23,8 @@
         , proc/1
         , handle_msg/2
         , continue_heal/4
-        , planning_view/0
-        , dispatch_tickets/1
-        , deliver_report/3
-        , copy_deferred_table/0
         , accept_retained_reports/1
         ]).
-
--boot_mnesia({copy_deferred_table, []}).
--copy_mnesia({copy_deferred_table, []}).
 
 -ifdef(TEST).
 %% Exported for test-suite access only. Not part of the public API.
@@ -40,8 +33,6 @@
 
 -record(autoheal, {delay, role, proc, timer}).
 
--define(DEFERRED_KEY, {?MODULE, deferred}).
--define(DEFERRED_TABLE, ekka_autoheal_deferred).
 -define(PENDING_KEY, {?MODULE, pending}).
 -define(RECHECK_REPORTS_KEY, {?MODULE, recheck_reports}).
 -define(WORKER_FAILED_KEY, {?MODULE, worker_failed}).
@@ -63,10 +54,7 @@
 
 init() ->
     case enabled() of
-        {true, Delay} ->
-            Waits = restore_deferred(),
-            [check_reporter_later(Ref, 0) || Ref <- maps:keys(Waits)],
-            #autoheal{delay = Delay};
+        {true, Delay} -> #autoheal{delay = Delay};
         false -> undefined
     end.
 
@@ -176,44 +164,6 @@ handle_msg({heal_partition, SplitView}, Autoheal = #autoheal{proc = _Proc}) ->
     ?LOG(info, "Ignoring a heal request while another heal is in progress: ~p", [SplitView]),
     Autoheal;
 
-handle_msg(save_deferred, Autoheal) ->
-    case persistent_term:get(?DEFERRED_KEY, #{}) of
-        {unsaved, Waits} -> save_or_retry(Waits, Autoheal#autoheal.delay);
-        _ -> ok
-    end,
-    Autoheal;
-handle_msg({check_reporter, Ref}, Autoheal) ->
-    case maps:find(Ref, deferred()) of
-        {ok, {dispatch, Ticket, Targets}} ->
-            start_dispatch(Ref, Ticket, Targets, Autoheal);
-        {ok, {Node, Details, _}} ->
-            Owner = self(),
-            spawn_link(fun() ->
-                Ready = enabled() =/= false andalso (catch reporter_ready(Node, Details)) =:= true,
-                Owner ! {autoheal, {reporter_checked, Ref, Ready}}
-            end),
-            Autoheal;
-        error -> Autoheal
-    end;
-handle_msg({reporter_checked, Ref, Ready}, Autoheal) ->
-    case maps:take(Ref, deferred()) of
-        {{dispatch, _, _}, _} -> Autoheal;
-        {{_, _, Reports}, Other} when Ready, Autoheal#autoheal.proc =:= undefined,
-                                            Autoheal#autoheal.timer =:= undefined ->
-            Next = {dispatch, make_ref(), lists:usort(Reports)},
-            checkpoint(Ref, Other#{Ref => Next}, Autoheal);
-        {_, _} ->
-            check_reporter_later(Ref, max(1000, Autoheal#autoheal.delay)),
-            Autoheal;
-        error -> Autoheal
-    end;
-handle_msg({dispatch_result, Ref, Ticket, Result}, Autoheal) ->
-    case maps:take(Ref, deferred()) of
-        {{dispatch, Ticket, [Target | Rest]}, Other} ->
-            finish_dispatch(Result, Target, Rest, Ref, Other, Autoheal);
-        _ -> Autoheal
-    end;
-
 handle_msg({worker_failed, Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
     erlang:put(?WORKER_FAILED_KEY, {error, Reason}),
     Autoheal;
@@ -223,8 +173,6 @@ handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
     Autoheal1 = Autoheal#autoheal{proc = undefined},
     Kind = take_worker(),
     case {Kind, take_worker_failed()} of
-        {_, {error, {await_reporter, Node, Details, Reports}}} ->
-            await_reporter(Node, Details, Reports, Autoheal1);
         {_, {error, {single_stopped_target, C, Error}}} ->
             recover_after_failed_heal(C, Error, Autoheal1);
         {_, {error, Reason}} ->
@@ -241,10 +189,7 @@ handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
 handle_msg({'EXIT', Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
     ?LOG(critical, "Autoheal process crashed: ~p", [Reason]),
     _ = take_worker_failed(),
-    case take_worker() of
-        {dispatch, Ref, _} -> check_reporter_later(Ref, max(1000, Autoheal#autoheal.delay));
-        _ -> ok
-    end,
+    _ = take_worker(),
     warn_pending_reports({worker_exit, Reason}),
     _Retry = ekka_node_monitor:run_after(1000, confirm_partition),
     cancel_planner(Autoheal#autoheal{proc = undefined});
@@ -300,12 +245,12 @@ find_heal_plan([{_Node, R0, P0} | Rest]) ->
 find_heal_plan([]) ->
     {}.
 
-plan_after_view(View, [], Delay, Autoheal) ->
-    plan_heal(View, [], Delay, Autoheal);
-plan_after_view(View, Reports, Delay, Autoheal) ->
+plan_after_view(SplitView, [], Delay, Autoheal) ->
+    plan_heal(SplitView, [], Delay, Autoheal);
+plan_after_view(SplitView, Reports, Delay, Autoheal) ->
     case ekka_membership:leader() of
         Leader when Leader =:= node() ->
-            plan_heal(View, Reports, Delay, Autoheal);
+            plan_heal(SplitView, Reports, Delay, Autoheal);
         Leader ->
             forward_reports(Leader, Reports),
             Autoheal
@@ -314,19 +259,19 @@ plan_after_view(View, Reports, Delay, Autoheal) ->
 %% A complete membership view hides the route divergence that the retained reports are
 %% about, so those reporters are restarted serially. The normal planner still wins when
 %% the view shows a split: the reports were only needed to get here.
-plan_heal({SplitView, Blocked}, PendingReports, Delay, Autoheal) ->
+plan_heal(SplitView, PendingReports, Delay, Autoheal) ->
     case find_heal_plan(SplitView) of
         {Candidates = [_ | _], Minority} ->
             %% Non-empty list of candidates, choose a coordinator.
             CoordNode = pick_coordinator(Candidates),
-            ekka_node_monitor:cast(CoordNode, {heal_cluster, Minority -- Blocked, SplitView}),
+            ekka_node_monitor:cast(CoordNode, {heal_cluster, Minority, SplitView}),
             Autoheal;
         {[], Cluster} ->
             %% It's very unlikely but possible to have empty list of candidates.
-            ekka_node_monitor:cast(node(), {heal_cluster, Cluster -- Blocked, SplitView}),
+            ekka_node_monitor:cast(node(), {heal_cluster, Cluster, SplitView}),
             Autoheal;
         {} ->
-            heal_reported_nodes(PendingReports -- Blocked, Delay, Autoheal)
+            heal_reported_nodes(PendingReports, Delay, Autoheal)
     end.
 
 resume_after_heal(Autoheal) ->
@@ -361,18 +306,18 @@ recheck_after_peer_heal(B, Autoheal) ->
             schedule_planner(0, Autoheal)
     end.
 
-plan_after_recheck(View, Pending, Delay, Autoheal, undefined) ->
-    plan_after_view(View, Pending, Delay, Autoheal);
-plan_after_recheck({[], _} = View, Pending, Delay, Autoheal, {Reports, _}) ->
+plan_after_recheck(SplitView, Pending, Delay, Autoheal, undefined) ->
+    plan_after_view(SplitView, Pending, Delay, Autoheal);
+plan_after_recheck([], Pending, Delay, Autoheal, {Reports, _}) ->
     ?LOG(warning, "Membership view is complete after peer recovery; partition reports from ~p "
          "only triggered a recheck. Verify cross-node MQTT delivery in both directions.", [Reports]),
-    plan_after_view(View, Pending, Delay, Autoheal);
-plan_after_recheck({SplitView, _} = View, Pending, Delay, Autoheal, {Reports, _}) ->
+    plan_after_view([], Pending, Delay, Autoheal);
+plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _}) ->
     case ekka_membership:leader() of
         Leader when Leader =:= node() ->
             ?LOG(warning, "Autoheal on ~p is planning a heal after peer recovery. "
                  "Partition reports from ~0p, split view: ~0p", [Leader, Reports, SplitView]),
-            plan_heal(View, Pending, Delay, Autoheal);
+            plan_heal(SplitView, Pending, Delay, Autoheal);
         Leader ->
             ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because ~p is leader. "
                  "Partition reports from ~0p, split view: ~0p", [node(), Leader, Reports, SplitView]),
@@ -467,8 +412,6 @@ heal_peers_then_handoff(Peers, Delay) ->
     case heal_peers(Peers, Delay) of
         ok ->
             handoff_coordinator(lists:reverse(Peers), Peers, Delay);
-        {error, {await_reporter, _, _, _}} = Deferred ->
-            Deferred;
         {error, Failure} = Error ->
             ?LOG(critical, "Cannot hand off this node's restart after a failed peer heal: ~p. "
                            "Waiting for a new partition event.", [Failure]),
@@ -480,8 +423,6 @@ heal_peers([], _Delay) ->
 heal_peers([Peer | Rest], Delay) ->
     case heal_peer(Peer, Delay, ?HEAL_ATTEMPTS) of
         ok -> heal_peers(Rest, Delay);
-        {error, {application_restart_failed, {listener_start_retrying, Details}}} ->
-            {error, {await_reporter, Peer, Details, Rest ++ [node()]}};
         Error -> {error, {Peer, Error}}
     end.
 
@@ -511,10 +452,19 @@ handoff_coordinator([Peer | Rest], Peers, Delay) ->
     end.
 
 request_handoff(Coordinator, Targets, Excluded, Delay, Attempts) ->
-    case rpc:call(Coordinator, ?MODULE, continue_heal,
-                  [Targets, Excluded, Delay, Attempts], 5000) of
+    request_handoff(Coordinator, [Targets, Excluded, Delay, Attempts], ?HEAL_ATTEMPTS).
+
+request_handoff(Coordinator, [Targets | _] = Args, Tries) ->
+    case rpc:call(Coordinator, ?MODULE, continue_heal, Args, 5000) of
         ok ->
             ok;
+        {error, monitor_not_ready} when Tries > 1 ->
+            %% The peer acknowledged its heal before its Ekka supervisor started.
+            %% It explicitly declined the handoff, so resending is safe.
+            timer:sleep(1000),
+            request_handoff(Coordinator, Args, Tries - 1);
+        {error, monitor_not_ready} ->
+            unavailable;
         {badrpc, {'EXIT', {undef, [{?MODULE, continue_heal, _, _} | _]}}} ->
             ?LOG(warning, "Node ~s does not support autoheal handoff", [Coordinator]),
             unavailable;
@@ -679,285 +629,26 @@ heal_nodes(Nodes, Delay, Attempts) ->
 heal_nodes(Nodes, Excluded, Delay, Attempts) ->
     heal_nodes(Nodes, Excluded, Delay, Attempts, undefined).
 
-heal_nodes(Requested, Excluded, Delay, Attempts, RecoveryTarget) ->
-    Nodes = Requested -- deferred_reporters(),
-    Batch = case lists:member(?REPORTED_HEAL, Excluded) of
-        true -> heal_reporters(Nodes, []);
-        false -> [{Node, heal_membership(Node)} || Node <- Nodes]
+heal_nodes(Nodes, Excluded, Delay, Attempts, RecoveryTarget) ->
+    Results = case lists:member(?REPORTED_HEAL, Excluded) of
+        true -> heal_reporters(Nodes);
+        false -> [{Node, heal_node(Node)} || Node <- Nodes]
     end,
-    case Batch of
-        {error, _} = Deferred -> Deferred;
-        Results -> settle_heal_results(Results, Excluded, Delay, Attempts, RecoveryTarget)
-    end.
+    settle_heal_results(Results, Excluded, Delay, Attempts, RecoveryTarget).
 
-%% Membership recovery is complete before the application retry starts. Keep
-%% the retained reports and replan using the current Mnesia views.
-heal_membership(Node) ->
-    case heal_node(Node) of
-        {error, {application_restart_failed, {listener_start_retrying, _}}} -> ok;
-        Result -> Result
-    end.
-
-%% When cycling the reporters themselves, a broker that failed to return
-%% cannot take traffic while the next reporter is restarted.
-heal_reporters([], Done) ->
-    lists:reverse(Done);
-heal_reporters([Node | Rest], Done) ->
-    case heal_node(Node) of
-        {error, {application_restart_failed, {listener_start_retrying, Details}}} ->
-            Refused = [Peer || {Peer, Result} <- Done, retryable(Result)],
-            {error, {await_reporter, Node, Details, Refused ++ Rest}};
-        {error, {application_restart_failed, _}} = Error when Rest =/= [] ->
-            ?LOG(warning, "Broker on ~p did not restart; stopping the reported-node heal. "
-                 "Remaining reporters: ~p", [Node, Rest]),
-            lists:reverse([{Node, Error} | Done]);
-        Result ->
-            heal_reporters(Rest, [{Node, Result} | Done])
-    end.
-
-await_reporter(_Node, _Details, [], Autoheal) ->
-    resume_after_heal(Autoheal);
-await_reporter(Node, Details, Reports, Autoheal) ->
-    Ref = make_ref(),
-    Waits = (deferred())#{Ref => {Node, Details, Reports}},
-    save_or_retry(Waits, Autoheal#autoheal.delay),
-    %% Reports received during this worker may duplicate its unfinished targets.
-    erlang:put(?PENDING_KEY, pending_reports() -- lists:usort(Reports)),
-    ?LOG(warning, "Deferring reporters ~p while listener startup retries on ~p", [Reports, Node]),
-    check_reporter_later(Ref, 0),
-    resume_after_heal(Autoheal).
-
-check_reporter_later(Ref, Delay) ->
-    erlang:send_after(Delay, self(), {autoheal, {check_reporter, Ref}}).
-
-%% The same ref is used for the whole serial plan, with one durable ticket per target.
-checkpoint(Ref, Waits, Autoheal) ->
-    case save_deferred(Waits) of
-        ok when is_map_key(Ref, Waits) -> check_reporter_later(Ref, 0);
-        ok -> ok;
-        error -> check_reporter_later(Ref, max(1000, Autoheal#autoheal.delay))
-    end,
-    Autoheal.
-
-start_dispatch(Ref, Ticket, Targets, Autoheal = #autoheal{proc = undefined, timer = undefined, delay = Delay}) ->
-    Monitor = self(),
-    remember_worker({dispatch, Ref, Ticket}),
-    Pid = spawn_link(fun() ->
-        Result = dispatch_report(Targets, Ticket, Delay),
-        Monitor ! {autoheal, {dispatch_result, Ref, Ticket, Result}}
-    end),
-    Autoheal#autoheal{role = coordinator, proc = Pid};
-start_dispatch(Ref, _, _, Autoheal) ->
-    check_reporter_later(Ref, max(1000, Autoheal#autoheal.delay)),
-    Autoheal.
-
-dispatch_report([Target | Rest], Ticket, Delay) ->
-    case ekka_membership:is_all_alive() andalso read_split_view() of
-        {ok, {View, _}} ->
-            %% A reachable minority member may be absent from our running_db_nodes.
-            case {lists:member(Target, ekka_mnesia:cluster_nodes(all)), find_heal_plan(View)} of
-                {false, _} -> {done, ok};
-                {true, {_, Minority}} ->
-                    case [N || N <- [Target | Rest], lists:member(N, Minority)] of
-                        [Target | _] -> deliver_ticket(Target, Ticket, Delay);
-                        [First | _] -> deliver_ticket(Target, Ticket, {yield_to, First});
-                        [] -> replan
-                    end;
-                {true, {}} -> deliver_ticket(Target, Ticket, Delay)
-            end;
-        _ -> retry
-    end.
-
-deliver_ticket(Target, Ticket, Action) ->
-    case rpc:call(Target, ?MODULE, deliver_report, [node(), Ticket, Action], 35000) of
-        {done, _} = Done -> Done;
-        {badrpc, {'EXIT', {undef, [{?MODULE, deliver_report, _, _} | _]}}} ->
-            ?LOG(warning, "Deferred heal on ~p awaits ticket support on that node", [Target]),
-            retry;
-        {badrpc, Reason} ->
-            ?LOG(warning, "Deferred heal on ~p has no confirmed reply: ~p; retrying the same ticket",
-                 [Target, Reason]),
-            retry;
-        retry -> retry;
-        aborted -> retry
-    end.
-
-finish_dispatch({done, {yield_to, First}}, Target, Rest, Ref, Other, Autoheal) ->
-    %% The target confirmed it did not execute this ticket. Heal the visible minority first.
-    Next = {dispatch, make_ref(), [First, Target | lists:delete(First, Rest)]},
-    checkpoint(Ref, Other#{Ref => Next}, Autoheal);
-finish_dispatch({done, ok}, _, [_ | _] = Rest, Ref, Other, Autoheal) ->
-    checkpoint(Ref, Other#{Ref => {dispatch, make_ref(), Rest}}, Autoheal);
-finish_dispatch({done, {error, {application_restart_failed, {listener_start_retrying, Details}}}},
-                Target, [_ | _] = Rest, Ref, Other, Autoheal) ->
-    checkpoint(Ref, Other#{Ref => {Target, Details, Rest}}, Autoheal);
-finish_dispatch({done, Result}, Target, Rest, Ref, Other, Autoheal) ->
+heal_reporters([]) ->
+    [];
+heal_reporters([Node | Rest]) ->
+    Result = heal_node(Node),
     case Result of
-        ok -> ok;
-        _ -> ?LOG(warning, "Deferred heal of ~p returned ~p; remaining reports: ~p", [Target, Result, Rest])
-    end,
-    checkpoint(Ref, Other, Autoheal);
-finish_dispatch(Reason, _, _, Ref, _, Autoheal = #autoheal{delay = Delay}) ->
-    check_reporter_later(Ref, max(1000, Delay)),
-    case Reason =:= replan andalso ekka_membership:leader() of
-        false -> Autoheal;
-        Leader when Leader =:= node() -> schedule_planner(0, Autoheal);
-        Leader ->
-            %% Ask the current leader to process the visible split without adding a reporter.
-            forward_reports(Leader, []),
-            Autoheal
-    end.
-
-%% The recipient keeps one receipt per coordinator. Before replacing it, consult
-%% the coordinator's committed plan so a delayed RPC cannot resurrect a retired ticket.
-dispatch_tickets(Target) ->
-    %% Delivery retries if the owner's copy is still loading.
-    [Ticket || {dispatch, Ticket, [Head | _]} <- maps:values(read_saved_waits(0)), Head =:= Target].
-
-deliver_report(Owner, Ticket, Action) ->
-    Lock = {{?MODULE, receipt, Owner}, self()},
-    global:trans(Lock, fun() -> receive_ticket(Owner, Ticket, Action) end, [node()], 0).
-
-receive_ticket(Owner, Ticket, Action) ->
-    ok = ensure_deferred_table(),
-    Key = {receipt, Owner},
-    Cache = {?MODULE, Key},
-    case mnesia:dirty_read(?DEFERRED_TABLE, Key) of
-        [{_, _, {Ticket, {done, _} = Done}}] -> Done;
-        [{_, _, {Ticket, running}}] ->
-            %% Acquiring the lock means the previous executor exited.
-            %% If its VM also died, restarting this broker again would be unsafe.
-            Result = case persistent_term:get(Cache, undefined) of
-                {Ticket, Saved} -> Saved;
-                _ -> {done, {error, unconfirmed_heal}}
-            end,
-            store_receipt(Key, {Ticket, Result}),
-            persistent_term:erase(Cache),
-            Result;
-        Previous ->
-            case can_accept_ticket(Owner, Ticket, Previous) of
-                true ->
-                    Result = execute_ticket(Key, Ticket, Action),
-                    %% A failed final disk write can be retried without cycling a live broker.
-                    persistent_term:put(Cache, {Ticket, Result}),
-                    store_receipt(Key, {Ticket, Result}),
-                    persistent_term:erase(Cache),
-                    Result;
-                false -> retry
-            end
-    end.
-
-can_accept_ticket(Owner, Ticket, Previous) ->
-    case rpc:call(Owner, ?MODULE, dispatch_tickets, [node()], 5000) of
-        Active when is_list(Active) ->
-            OldTickets = [Old || {_, _, {Old, _}} <- Previous],
-            lists:member(Ticket, Active) andalso
-                not lists:any(fun(Old) -> lists:member(Old, Active) end, OldTickets);
-        _ -> false
-    end.
-
-execute_ticket(_, _, {yield_to, _} = Yield) -> {done, Yield};
-execute_ticket(Key, Ticket, Delay) ->
-    store_receipt(Key, {Ticket, running}),
-    {done, heal_peer(node(), Delay, ?HEAL_ATTEMPTS)}.
-
-store_receipt(Key, Receipt) ->
-    {atomic, ok} = mnesia:sync_transaction(fun() ->
-        mnesia:write({?DEFERRED_TABLE, Key, Receipt})
-    end),
-    ok = mnesia:sync_log().
-
-deferred() ->
-    case persistent_term:get(?DEFERRED_KEY, #{}) of
-        {unsaved, Waits} -> Waits;
-        Waits -> Waits
-    end.
-
-%% Only the local monitor writes this snapshot. Keeping it in a local_content
-%% disc copy ties its lifetime to this node's schema, including explicit leave.
-restore_deferred() ->
-    case persistent_term:get(?DEFERRED_KEY, undefined) of
-        {unsaved, Waits} ->
-            %% Keep a failed write retryable across an application restart.
-            self() ! {autoheal, save_deferred},
-            Waits;
+        ok -> [{Node, ok} | heal_reporters(Rest)];
+        %% A refused admission has not stopped this broker.
+        {error, {guard_refused, _}} -> [{Node, Result} | heal_reporters(Rest)];
         _ ->
-            Waits = read_saved_waits(infinity),
-            persistent_term:put(?DEFERRED_KEY, Waits),
-            Waits
+            ?LOG(warning, "Stopping the reported-node heal after ~p returned ~p; remaining: ~p",
+                 [Node, Result, Rest]),
+            [{Node, Result}]
     end.
-
-read_saved_waits(Timeout) ->
-    case lists:member(?DEFERRED_TABLE, mnesia:system_info(local_tables)) of
-        true ->
-            ok = mnesia:wait_for_tables([?DEFERRED_TABLE], Timeout),
-            case mnesia:dirty_read(?DEFERRED_TABLE, node()) of
-                [] -> #{};
-                [{_, _, Waits}] -> Waits
-            end;
-        false -> #{}
-    end.
-
-save_or_retry(Waits, Delay) ->
-    case save_deferred(Waits) of
-        ok -> ok;
-        error ->
-            persistent_term:put(?DEFERRED_KEY, {unsaved, Waits}),
-            erlang:send_after(max(1000, Delay), self(), {autoheal, save_deferred})
-    end.
-
-save_deferred(Waits) ->
-    try
-        ok = ensure_deferred_table(),
-        {atomic, ok} = mnesia:sync_transaction(fun() ->
-            case map_size(Waits) of
-                0 -> mnesia:delete({?DEFERRED_TABLE, node()});
-                _ -> mnesia:write({?DEFERRED_TABLE, node(), Waits})
-            end
-        end),
-        ok = mnesia:sync_log(),
-        persistent_term:put(?DEFERRED_KEY, Waits)
-    catch Class:Reason ->
-        ?LOG(error, "Could not persist deferred autoheal reports on ~p: ~p:~p; will retry",
-             [node(), Class, Reason]),
-        error
-    end.
-
-ensure_deferred_table() ->
-    case lists:member(?DEFERRED_TABLE, mnesia:system_info(local_tables)) of
-        true -> ok;
-        false ->
-            %% A schema change (including leave) can be coordinated by any member.
-            %% Include offline members so creation waits for their copies. Older members
-            %% cannot add a copy on startup and need one to take the schema write lock.
-            ok = ekka_mnesia:create_table(?DEFERRED_TABLE,
-                [{disc_copies, ekka_mnesia:cluster_nodes(all)}, {local_content, true},
-                 {attributes, [owner, waits]}]),
-            copy_deferred_table()
-    end.
-
-copy_deferred_table() ->
-    case lists:member(?DEFERRED_TABLE, mnesia:system_info(tables)) andalso
-         not lists:member(?DEFERRED_TABLE, mnesia:system_info(local_tables)) of
-        true -> ekka_mnesia:copy_table(?DEFERRED_TABLE, disc_copies);
-        false -> ok
-    end.
-
-deferred_reporters() ->
-    lists:usort(lists:append([Reports || {_, _, Reports} <- maps:values(deferred())])).
-
-%% Read each coordinator's deferred targets along with its membership view.
-planning_view() ->
-    {ekka_mnesia:cluster_view(), deferred_reporters()}.
-
-reporter_ready(Node, #{application := App, worker := Worker})
-  when is_atom(App), is_pid(Worker), node(Worker) =:= Node ->
-    %% The broker may already be listening while later reboot callbacks are still running.
-    rpc:call(Node, erlang, is_process_alive, [Worker], 5000) =:= false andalso
-        ekka_node:is_running(Node, App, 5000);
-reporter_ready(Node, _LegacyListenerError) ->
-    %% Earlier EMQX callbacks supplied the error alone, without the retry worker.
-    ekka_node:is_running(Node, emqx, 5000).
 
 settle_heal_results([{C, {error, {application_restart_failed, {listener_retry_failed, _}}} = Error}],
                     _Excluded, _Delay, _Attempts, C) ->
@@ -984,15 +675,14 @@ retry_heal({Failed, _Excluded, _RecoveryTarget}, _Delay, 0) ->
 retry_heal(State = {Failed, Excluded, RecoveryTarget}, Delay, Attempts) ->
     timer:sleep(Delay),
     case read_split_view() of
-        {ok, {SplitView, Blocked}} ->
+        {ok, SplitView} ->
             case find_heal_plan(SplitView) of
                 {Candidates, Minority} ->
-                    dispatch_retry(Candidates, Minority, lists:usort(Blocked ++ Excluded),
-                                   Delay, Attempts, RecoveryTarget);
+                    dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget);
                 {} ->
                     case lists:member(?REPORTED_HEAL, Excluded) of
                         true ->
-                            heal_nodes([Node || {Node, _} <- Failed] -- Blocked, Excluded, Delay, Attempts);
+                            heal_nodes([Node || {Node, _} <- Failed], Excluded, Delay, Attempts);
                         false ->
                             ok
                     end
@@ -1020,8 +710,12 @@ dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget) 
     end.
 
 continue_heal(Targets, Excluded, Delay, Attempts) ->
-    ekka_node_monitor ! {autoheal, {continue_heal, Targets, Excluded, Delay, Attempts}},
-    ok.
+    case whereis(ekka_node_monitor) of
+        undefined -> {error, monitor_not_ready};
+        Monitor ->
+            Monitor ! {autoheal, {continue_heal, Targets, Excluded, Delay, Attempts}},
+            ok
+    end.
 
 %% Only a refusal that happened before the membership change started and is known to be
 %% transient can be retried. Any other error means the change may have started or its
@@ -1032,24 +726,15 @@ retryable(_) -> false.
 
 read_split_view() ->
     Nodes = ekka_mnesia:cluster_nodes(all),
-    case rpc:multicall(Nodes, ?MODULE, planning_view, [], 30000) of
-        {Replies, []} when length(Replies) =:= length(Nodes) ->
-            Samples = [planning_sample(N, R) || {N, R} <- lists:zip(Nodes, Replies)],
-            case [N || {N, View, Held} <- Samples, not (valid_view(N, View) andalso is_node_list(Held))] of
-                [] ->
-                    Views = [View || {_, View, _} <- Samples],
-                    Blocked = lists:usort(lists:append([Held || {_, _, Held} <- Samples])),
-                    {ok, {find_split_view(Nodes, Views), Blocked}};
+    case rpc:multicall(Nodes, ekka_mnesia, cluster_view, [], 30000) of
+        {Views, []} when length(Views) =:= length(Nodes) ->
+            case [N || {N, View} <- lists:zip(Nodes, Views), not valid_view(N, View)] of
+                [] -> {ok, find_split_view(Nodes, Views)};
                 Invalid -> {error, {invalid_cluster_views, Invalid}}
             end;
-        {_, BadNodes} ->
+        {_Views, BadNodes} ->
             {error, {cluster_view_unavailable, BadNodes}}
     end.
-
-planning_sample(Node, {badrpc, {'EXIT', {undef, [{?MODULE, planning_view, [], _} | _]}}}) ->
-    {Node, rpc:call(Node, ekka_mnesia, cluster_view, [], 5000), []};
-planning_sample(Node, {View, Held}) -> {Node, View, Held};
-planning_sample(Node, Invalid) -> {Node, Invalid, []}.
 
 valid_view(Node, {Running, Stopped}) ->
     is_node_list(Running) andalso is_node_list(Stopped) andalso
@@ -1125,7 +810,7 @@ retain_report(Node) ->
     retain_reports([Node]).
 
 retain_reports(Reports) ->
-    erlang:put(?PENDING_KEY, lists:usort(Reports ++ pending_reports()) -- deferred_reporters()).
+    erlang:put(?PENDING_KEY, lists:usort(Reports ++ pending_reports())).
 
 pending_reports() ->
     case erlang:get(?PENDING_KEY) of
@@ -1143,14 +828,15 @@ heal_node(Node) ->
     Result = rpc:call(Node, ekka_cluster, heal, [shutdown_and_reboot], 30000),
     case Result of
         ok ->
-            ?LOG(info, "Healed ~s for autoheal", [Node]),
+            ?LOG(info, "Membership recovery completed on ~s", [Node]),
+            ok;
+        %% Older brokers acknowledge the membership restart on their first listener retry.
+        {error, {application_restart_failed, {listener_start_retrying, _}}} ->
+            ?LOG(info, "Membership recovered on ~s; listener startup is retrying locally", [Node]),
             ok;
         {error, {guard_refused, Reason}} ->
             ?LOG(warning, "Heal ~s was refused: ~p", [Node, Reason]),
             {error, {guard_refused, Reason}};
-        {error, {application_restart_failed, {listener_start_retrying, _}}} = Pending ->
-            ?LOG(warning, "Mnesia healed on ~s; listener startup is retrying locally", [Node]),
-            Pending;
         {error, Reason} ->
             ?LOG(warning, "Heal ~s failed: ~p", [Node, Reason]),
             {error, Reason};
