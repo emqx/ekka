@@ -804,7 +804,7 @@ finish_dispatch(Reason, _, _, Ref, _, Autoheal = #autoheal{delay = Delay}) ->
         Leader when Leader =:= node() -> schedule_planner(0, Autoheal);
         Leader ->
             %% Ask the current leader to process the visible split without adding a reporter.
-            rpc:cast(Leader, ?MODULE, accept_retained_reports, [[]]),
+            forward_reports(Leader, []),
             Autoheal
     end.
 
@@ -928,9 +928,10 @@ ensure_deferred_table() ->
         true -> ok;
         false ->
             %% A schema change (including leave) can be coordinated by any member.
-            %% OTP needs a local copy there to take the write lock on a local_content table.
+            %% Include offline members so creation waits for their copies. Older members
+            %% cannot add a copy on startup and need one to take the schema write lock.
             ok = ekka_mnesia:create_table(?DEFERRED_TABLE,
-                [{disc_copies, ekka_mnesia:running_nodes()}, {local_content, true},
+                [{disc_copies, ekka_mnesia:cluster_nodes(all)}, {local_content, true},
                  {attributes, [owner, waits]}]),
             copy_deferred_table()
     end.
