@@ -124,6 +124,34 @@ t_unconfirmed_reporter_stops_batch(_Config) ->
     with_reported_heal([ah_unc1, ah_unc2, ah_unc3], fun complete_view/2, 2, Setup,
         fun([A, _, C]) -> expect_heals([C, A]) end).
 
+t_unknown_result_after_refusal_stops_reported_heal(_Config) ->
+    Test = self(),
+    with_heal_cluster([ah_mix1, ah_mix2, ah_mix3], fun complete_view/2, fun([A, B, C]) ->
+        mock_heal(A, Test, fun(1) -> {error, {guard_refused, busy}}; (_) -> ok end),
+        ok = rpc:call(B, meck, new, [ekka_cluster, [passthrough, no_link]]),
+        mock_heal(C, Test, fun(_) -> ok end),
+        %% Hold a fresh report on the worker so its failure is observable at the monitor.
+        watch_recovery_logs(C),
+        ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
+            Test ! {unknown_target, self()},
+            receive release -> exit(unknown_heal_outcome) end
+        end]),
+        Marker = {ekka_autoheal, reported_heal},
+        ok = rpc:call(C, ekka_autoheal, continue_heal, [[A, B, C], [Marker], 10, 3]),
+        expect_heal_calls([A]),
+        Worker = receive {unknown_target, Pid} -> Pid after 5000 -> ct:fail(no_second_target) end,
+        report_partitions(C, [B]),
+        Worker ! release,
+        receive
+            {autoheal_log, "Autoheal on " ++ _,
+             [C, {reported_heal_stopped, [{A, {error, {guard_refused, busy}}},
+                                          {B, {badrpc, _}}], [C]}, [B]]} -> ok
+        after 5000 -> ct:fail(batch_failure_lost)
+        end,
+        ?assertEqual(1, rpc:call(A, meck, num_calls, [ekka_cluster, heal, 1])),
+        ?assertEqual(0, rpc:call(C, meck, num_calls, [ekka_cluster, heal, 1]))
+    end).
+
 t_handoff_retries_monitor_startup(_Config) ->
     Setup = fun([_, _, C]) ->
         ok = rpc:call(C, meck, new, [ekka_autoheal, [passthrough, no_link]]),
