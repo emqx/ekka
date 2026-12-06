@@ -46,7 +46,7 @@
 -record(state, {
           partitions :: list(node()),
           heartbeat  :: undefined | reference(),
-          autoheal   :: ekka_autoheal:autoheal(),
+          autoheal   :: undefined | ekka_autoheal:autoheal(),
           autoclean  :: ekka_autoclean:autoclean()
          }).
 

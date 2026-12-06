@@ -101,7 +101,7 @@ ring() ->
 ring(Status) ->
     lists:keysort(#member.hash, members(Status)).
 
--spec(local_member() -> member()).
+-spec(local_member() -> member() | false).
 local_member() ->
     lookup_member(node()).
 
@@ -339,7 +339,7 @@ handle_cast({node_down, Node}, State) ->
 
 handle_cast({joining, Node}, State) ->
     ?LOG(info, "Node ~s joining", [Node]),
-    Member = member_or_placeholder(Node),
+    Member = member_or_placeholder(Node, joining),
     insert(Member#member{status = joining}),
     maybe_ping(Member, Node),
     notify({node, joining, Node}, State),
@@ -428,14 +428,14 @@ code_change(_OldVsn, State, _Extra) ->
 lookup(Node) ->
     ets:lookup(membership, Node).
 
-member_or_placeholder(Node) ->
+member_or_placeholder(Node, Status) ->
     case lookup(Node) of
         [Member] -> Member;
-        [] -> #member{node = Node}
+        [] -> #member{node = Node, status = Status}
     end.
 
 update_member(Node, Status, Mnesia) ->
-    Member = member_or_placeholder(Node),
+    Member = member_or_placeholder(Node, Status),
     insert(Member#member{status = Status, mnesia = Mnesia}),
     maybe_ping(Member, Node).
 
