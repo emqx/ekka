@@ -341,7 +341,6 @@ handle_cast({joining, Node}, State) ->
     ?LOG(info, "Node ~s joining", [Node]),
     Member = member_or_placeholder(Node, joining),
     insert(Member#member{status = joining}),
-    maybe_ping(Member, Node),
     notify({node, joining, Node}, State),
     {noreply, State};
 
@@ -436,16 +435,7 @@ member_or_placeholder(Node, Status) ->
 
 update_member(Node, Status, Mnesia) ->
     Member = member_or_placeholder(Node, Status),
-    insert(Member#member{status = Status, mnesia = Mnesia}),
-    maybe_ping(Member, Node).
-
-%% A member restored from the old code, or announced before its identity was
-%% exchanged, is refreshed with a ping instead of being used for ordering.
-maybe_ping(Member, Node) ->
-    case is_known(Member) of
-        true -> ok;
-        false -> spawn(?MODULE, ping, [Node, local_member()])
-    end.
+    insert(Member#member{status = Status, mnesia = Mnesia}).
 
 insert(Member) ->
     ets:insert(membership, Member#member{ltime = erlang:timestamp()}).
