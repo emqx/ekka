@@ -16,6 +16,7 @@
 
 -module(ekka_locker).
 
+-include("ekka.hrl").
 -include_lib("stdlib/include/ms_transform.hrl").
 
 -ifdef(TEST).
@@ -141,12 +142,24 @@ acquire(Name, Resource, leader, Piggyback) when is_atom(Name)->
     end;
 acquire(Name, Resource, quorum, Piggyback) when is_atom(Name) ->
     Ring = ekka_membership:ring(up),
-    Nodes = ekka_ring:find_nodes(Resource, Ring),
-    acquire_locks(Nodes, Name, lock_obj(Resource), Piggyback);
+    case complete_ring(Ring) of
+        true ->
+            Nodes = ekka_ring:find_nodes(Resource, Ring),
+            acquire_locks(Nodes, Name, lock_obj(Resource), Piggyback);
+        false ->
+            %% A partial ring can select a different lock quorum on each node.
+            {false, [{node(), incomplete_membership}]}
+    end;
 
 acquire(Name, Resource, all, Piggyback) when is_atom(Name) ->
     acquire_locks(ekka_membership:nodelist(up),
                  Name, lock_obj(Resource), Piggyback).
+
+complete_ring(Ring) ->
+    Ring =/= [] andalso lists:all(fun known_member/1, Ring).
+
+known_member(#member{guid = Guid, hash = Hash}) ->
+    Guid =/= undefined andalso is_integer(Hash).
 
 acquire_locks(Nodes, Name, LockObj, Piggyback) ->
     {ResL, _BadRes} = multicall(Nodes, {?MODULE, acquire_lock, [Name, LockObj, Piggyback]}, ?MC_TIMEOUT),
@@ -210,7 +223,12 @@ release(Name, Resource, leader) ->
     end;
 release(Name, Resource, quorum) ->
     Ring = ekka_membership:ring(up),
-    Nodes = ekka_ring:find_nodes(Resource, Ring),
+    Nodes = case complete_ring(Ring) of
+                true -> ekka_ring:find_nodes(Resource, Ring);
+                %% Release may follow an acquisition made with a complete ring.
+                %% Contact all up members rather than guess its former quorum.
+                false -> ekka_membership:nodelist(up)
+            end,
     release_locks(Nodes, Name, lock_obj(Resource));
 release(Name, Resource, all) ->
     release_locks(ekka_membership:nodelist(up), Name, lock_obj(Resource)).

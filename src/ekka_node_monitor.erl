@@ -374,23 +374,14 @@ confirm_partition(Partitions, State) ->
                     schedule_retry(Partitions, cluster_not_converged),
                     State;
                 true ->
-                    Leader = ekka_membership:leader(),
-                    case ekka_node:is_running(Leader, ekka) of
-                        false ->
-                            schedule_retry(Partitions, {leader_down, Leader}),
-                            State;
-                        true ->
-                            %% The leader may have changed while the check was running.
-                            case ekka_membership:leader() of
-                                Self when Self =:= node() ->
-                                    confirm_local_report(Partitions, State);
-                                Leader2 when Leader2 =:= Leader ->
-                                    start_report(Leader, Partitions),
-                                    State;
-                                _ ->
-                                    schedule_retry(Partitions, leader_changed),
-                                    State
-                            end
+                    case ekka_membership:leader() of
+                        Self when Self =:= node() ->
+                            confirm_local_report(Partitions, State);
+                        Leader ->
+                            %% The acknowledged report also checks that the receiver
+                            %% is still leader. Its result drives the next retry.
+                            start_report(Leader, Partitions),
+                            State
                     end
             end
     end.

@@ -300,9 +300,8 @@ t_peer_recheck_forwards_other_reports_to_leader(_Config) ->
         ok = rpc:call(A, meck, expect, [ekka_membership, leader, fun() -> B end]),
         ok = rpc:call(B, meck, new, [ekka_autoheal, [passthrough, no_link]]),
         ok = rpc:call(B, meck, expect, [ekka_autoheal, accept_retained_reports,
-            fun(Reports, {Sender, Ref}) ->
+            fun(Reports, _Receipt) ->
                 Test ! {forwarded, Reports},
-                Sender ! {receipt, Ref, consumed},
                 {ok, self()}
             end]),
         report_partitions(A, [A, B, C])
@@ -732,7 +731,7 @@ run_leader_restart_scenario(ClearBeforeRecovery) ->
         ok = wait_until(fun() -> rpc:call(R, ekka_node_monitor, partitions, []) =:= [P] end, 100),
         ok = rpc:call(L, application, stop, [ekka]),
         %% Wait for the first confirmation to observe L as unavailable.
-        receive {is_running, R, L, false} -> ok after 5000 -> ct:fail(no_first_confirm) end,
+        receive {leader_checked, R, L} -> ok after 5000 -> ct:fail(no_first_confirm) end,
         case ClearBeforeRecovery of
             true ->
                 true = rpc:cast(R, erlang, send,
@@ -752,9 +751,6 @@ run_leader_restart_scenario(ClearBeforeRecovery) ->
                 after 6000 -> ok
                 end,
                 receive {cluster_view, P} -> ct:fail(planned_after_partition_cleared)
-                after 0 -> ok
-                end,
-                receive {is_running, R, _, _} -> ct:fail(confirmed_after_partition_cleared)
                 after 0 -> ok
                 end;
             false ->
@@ -910,9 +906,9 @@ check_concurrent_report(Names, Outcome) ->
         snabbkaffe:stop()
     end.
 
-%% A3: a handoff is acknowledged only after it is registered. A busy target
-%% queues it and runs it after the current worker exits.
-t_busy_handoff_is_queued_and_acknowledged(_Config) ->
+%% A3: a busy target explicitly refuses the handoff instead of acknowledging
+%% a request that it cannot safely start.
+t_busy_handoff_is_rejected(_Config) ->
     [N1, N2, N3] = Nodes = lists:map(fun start_slave_node/1, [hq1, hq2, hq3]),
     try
         ok = rpc:call(N2, ekka, join, [N1]),
@@ -925,13 +921,15 @@ t_busy_handoff_is_queued_and_acknowledged(_Config) ->
                  after 5000 -> ct:fail(no_initial_heal)
                  end,
         receive {heal_called, N2} -> ok after 0 -> ct:fail(no_initial_heal_call) end,
-        %% The target is busy, but the request is queued and acknowledged.
-        ok = rpc:call(N3, ekka_autoheal, continue_heal, [[N1], [], 100, 3], 5000),
+        ?assertEqual({error, busy},
+                     rpc:call(N3, ekka_autoheal, continue_heal, [[N1], [], 100, 3], 5000)),
         receive {heal_called, N1} -> ct:fail(handoff_started_before_worker_exit)
         after 500 -> ok
         end,
         Worker ! release,
-        expect_heal_called(N1, 15000),
+        receive {heal_called, N1} -> ct:fail(stale_handoff_started)
+        after 3000 -> ok
+        end,
         expect_heals([])
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
@@ -968,7 +966,6 @@ t_unconfirmed_forward_is_not_replayed(_Config) ->
     Test = self(),
     with_heal_cluster([fw_down1, fw_down2, fw_down3], watched_complete_view(Test),
         fun([Leader, Sender, Reporter]) ->
-            ok = watch_recovery_logs(Sender, critical),
             ok = install_planner_drop(Leader, 1),
             ok = mock_heal(Reporter, Test, fun(_) -> ok end),
             ok = rpc:call(Leader, meck, new, [ekka_autoheal, [passthrough, no_link]]),
@@ -981,7 +978,6 @@ t_unconfirmed_forward_is_not_replayed(_Config) ->
             ok = rpc:call(Sender, ekka_autoheal, accept_retained_reports, [[Reporter]]),
             receive {accepted, {ok, _}} -> ok after 10000 -> ct:fail(no_acceptance) end,
             ok = rpc:call(Leader, application, stop, [ekka]),
-            expect_log_prefix("Consumption of partition reports", 5000),
             ok = rpc:call(Leader, ekka, start, []),
             receive
                 {accepted, _} -> ct:fail(replayed_forward);
@@ -1098,12 +1094,12 @@ watch_reports(Node, Test) ->
         end]).
 
 watch_confirm_targets(Node, Test) ->
-    ok = rpc:call(Node, meck, new, [ekka_node, [passthrough, no_link]]),
-    ok = rpc:call(Node, meck, expect, [ekka_node, is_running,
-        fun(Target, App) ->
-            Result = meck:passthrough([Target, App]),
-            Test ! {is_running, node(), Target, Result},
-            Result
+    ok = rpc:call(Node, meck, new, [ekka_membership, [passthrough, no_link]]),
+    ok = rpc:call(Node, meck, expect, [ekka_membership, leader,
+        fun() ->
+            Leader = meck:passthrough([]),
+            Test ! {leader_checked, node(), Leader},
+            Leader
         end]).
 
 inject_partition(Node, Peer) ->
@@ -1203,7 +1199,8 @@ expect_log_args(Prefix, Pred, Timeout) ->
 
 expect_report_retry_log(Leader, Timeout) ->
     expect_log_args("Cannot report the partitions",
-                    fun([_Partitions, Reason]) -> Reason =:= {leader_down, Leader};
+                    fun([_Partitions, {report_failed, Target, _}]) ->
+                        Target =:= Leader;
                        (_) -> false
                     end, Timeout).
 

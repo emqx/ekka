@@ -53,10 +53,24 @@ t_acquire_release_leader(_) ->
 
 t_acquire_release_quorum(_) ->
     Node = node(),
-    ok = meck:expect(ekka_membership, ring, fun(_) -> [#member{node = Node, status = up}] end),
+    Known = #member{node = Node, guid = <<1>>, hash = 1, status = up},
+    ok = meck:expect(ekka_membership, ring, fun(_) -> [Known] end),
     ?assertEqual({true, [Node]}, ekka_locker:acquire(?SERVER, resource, quorum)),
     ?assertEqual({true, [Node]}, ekka_locker:acquire(?SERVER, resource, quorum)),
     ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)),
+    ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)).
+
+t_quorum_acquire_rejects_incomplete_ring(_) ->
+    Node = node(),
+    Known = #member{node = Node, guid = <<1>>, hash = 1, status = up},
+    Unknown = #member{node = 'unknown@127.0.0.1', status = up},
+    ok = meck:expect(ekka_membership, ring, fun(_) -> [Known, Unknown] end),
+    ?assertEqual({false, [{Node, incomplete_membership}]},
+                 ekka_locker:acquire(?SERVER, resource, quorum)),
+    ok = meck:expect(ekka_membership, ring, fun(_) -> [Known] end),
+    ?assertEqual({true, [Node]}, ekka_locker:acquire(?SERVER, resource, quorum)),
+    ok = meck:expect(ekka_membership, ring, fun(_) -> [Known, Unknown] end),
+    ok = meck:expect(ekka_membership, nodelist, fun(_) -> [Node] end),
     ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)).
 
 t_acquire_release_all(_) ->

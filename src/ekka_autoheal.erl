@@ -41,10 +41,8 @@
 -define(WORKER_FAILED_KEY, {?MODULE, worker_failed}).
 -define(WORKER_KEY, {?MODULE, worker}).
 -define(ACCEPTED_REPORTS_KEY, {?MODULE, accepted_reports}).
--define(QUEUED_HEALS_KEY, {?MODULE, queued_heals}).
 -define(PLANNER_LOG_KEY, {?MODULE, planner_log}).
 -define(PLANNER_LOG_INTERVAL, 60000).
--define(MAX_QUEUED_HEALS, 8).
 %% Older workers only subtract exclusions from node lists, so the marker is safe to forward.
 -define(REPORTED_HEAL, {?MODULE, reported_heal}).
 
@@ -101,10 +99,7 @@ handle_msg({report_partition, Node}, Autoheal = #autoheal{delay = Delay}) ->
             Autoheal
     end;
 
-handle_msg({retained_reports, Reports, Receipt}, Autoheal) ->
-    Key = {?MODULE, receipts},
-    Receipts = case get(Key) of undefined -> []; List -> List end,
-    put(Key, [Receipt | Receipts]),
+handle_msg({retained_reports, Reports, _Receipt}, Autoheal) ->
     handle_msg({retained_reports, Reports}, Autoheal);
 
 handle_msg({retained_reports, Reports}, Autoheal = #autoheal{proc = Proc, delay = Delay}) ->
@@ -191,14 +186,14 @@ handle_msg({worker_failed, _Pid, _Reason}, Autoheal) ->
     Autoheal;
 handle_msg({'EXIT', Pid, {dispatch_result, Result}}, Autoheal = #autoheal{proc = Pid}) ->
     _ = take_worker(),
-    start_queued(after_dispatch(Result, Autoheal#autoheal{proc = undefined}));
+    after_dispatch(Result, Autoheal#autoheal{proc = undefined});
 handle_msg({retry_forward, Reports}, Autoheal = #autoheal{delay = Delay}) ->
     retain_reports(Reports),
     ensure_planner(Delay, Autoheal);
 handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
-    start_queued(finish_worker(normal, Autoheal));
+    finish_worker(normal, Autoheal);
 handle_msg({'EXIT', Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
-    start_queued(finish_worker(Reason, Autoheal));
+    finish_worker(Reason, Autoheal);
 
 handle_msg(Msg, Autoheal) ->
     ?LOG(critical, "Unexpected msg: ~p", [Msg, Autoheal]),
@@ -233,19 +228,6 @@ finish_worker(Reason, Autoheal) ->
             cancel_planner(Idle)
     end.
 
-%% A handoff accepted while the previous worker was busy starts as soon as this
-%% node is idle again.
-start_queued(Autoheal = #autoheal{proc = undefined}) ->
-    case take_queued() of
-        [] ->
-            Autoheal;
-        Request ->
-            ?LOG(info, "Starting a queued autoheal handoff: ~0p", [Request]),
-            start_queued(handle_msg(Request, Autoheal))
-    end;
-start_queued(Autoheal) ->
-    Autoheal.
-
 start_heal_cluster(_Minority, _SplitView, #autoheal{proc = Proc}) when Proc =/= undefined ->
     {error, busy};
 start_heal_cluster(_Minority, _SplitView, undefined) ->
@@ -274,37 +256,7 @@ start_continue_heal(Targets, Excluded, Delay, Attempts,
                 worker_result(fun() -> heal_nodes(Targets, Excluded, Delay, Attempts) end)
             end),
             {ok, Autoheal#autoheal{role = coordinator, proc = Worker}};
-        {true, _} ->
-            case enqueue_heal(Targets, Excluded, Delay, Attempts) of
-                ok -> {ok, Autoheal};
-                {error, full} -> {error, busy}
-            end
-    end.
-
-enqueue_heal(Targets, Excluded, Delay, Attempts) ->
-    Queue = queued_heals(),
-    Request = {continue_heal, Targets, Excluded, Delay, Attempts},
-    Duplicate = lists:member(Request, Queue),
-    case {Duplicate, length(Queue) >= ?MAX_QUEUED_HEALS} of
-        {true, _} -> ok;
-        {false, true} -> {error, full};
-        {false, false} ->
-            put(?QUEUED_HEALS_KEY, Queue ++ [Request]),
-            ok
-    end.
-
-queued_heals() ->
-    case get(?QUEUED_HEALS_KEY) of
-        undefined -> [];
-        Queue -> Queue
-    end.
-
-take_queued() ->
-    case queued_heals() of
-        [] -> [];
-        [Request | Rest] ->
-            put(?QUEUED_HEALS_KEY, Rest),
-            Request
+        {true, _} -> {error, busy}
     end.
 
 find_split_view(Nodes, Views) ->
@@ -569,18 +521,8 @@ forward_reports(Leader, Reports, Autoheal) ->
     Autoheal.
 
 deliver_reports(Monitor, Leader, Reports) ->
-    Ref = make_ref(),
-    case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports, {self(), Ref}], 10000) of
-        {ok, Receiver} when is_pid(Receiver) ->
-            %% The recipient signals consumption when its planner takes the pending batch.
-            Watch = monitor(process, Receiver),
-            receive
-                {receipt, Ref, consumed} -> demonitor(Watch, [flush]);
-                {receipt, Ref, {discarded, Reason}} ->
-                    demonitor(Watch, [flush]),
-                    warn_forward(Leader, Reports, Reason);
-                {'DOWN', Watch, process, Receiver, Why} -> warn_forward(Leader, Reports, Why)
-            end;
+    case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports, undefined], 10000) of
+        {ok, Receiver} when is_pid(Receiver) -> ok;
         {error, Reason} when Reason =:= not_leader orelse Reason =:= disabled orelse
                              Reason =:= unavailable ->
             Monitor ! {autoheal, {retry_forward, Reports}};
@@ -616,7 +558,7 @@ accept_retained_reports(Reports) when is_list(Reports) ->
     ok.
 
 %% New senders use this entry so that delivery is acknowledged only after the
-%% receiver has recorded the reports.
+%% receiver has recorded the reports. Keep the receipt argument for compatibility.
 accept_retained_reports(Reports, Receipt) when is_list(Reports) ->
     try
         gen_server:call(ekka_node_monitor, {retained_reports, Reports, Receipt}, 9000)
@@ -1024,7 +966,7 @@ take_worker() ->
     end.
 
 warn_pending_reports(Reason) ->
-    warn_pending_reports(Reason, take_pending({discarded, Reason})).
+    warn_pending_reports(Reason, take_pending()).
 
 warn_pending_reports(_Reason, []) -> ok;
 warn_pending_reports(Reason, Reporters) ->
@@ -1035,7 +977,7 @@ warn_pending_reports(Reason, Reporters) ->
          [node(), Reason, Reporters]).
 
 drop_pending(Reason) ->
-    case take_pending({discarded, Reason}) of
+    case take_pending() of
         [] ->
             ok;
         Dropped ->
@@ -1113,13 +1055,7 @@ pending_reports() ->
         Pending -> Pending
     end.
 
-take_pending() -> take_pending(consumed).
-
-take_pending(Disposition) ->
-    case erase({?MODULE, receipts}) of
-        undefined -> ok;
-        Receipts -> [Pid ! {receipt, Ref, Disposition} || {Pid, Ref} <- Receipts]
-    end,
+take_pending() ->
     case erlang:erase(?PENDING_KEY) of
         undefined -> [];
         Pending -> Pending
