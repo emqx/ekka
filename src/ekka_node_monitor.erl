@@ -28,6 +28,12 @@
 %% Internal Exports
 -export([cast/2, run_after/2]).
 
+%% RPC entry points used by peers that support acknowledged delivery.
+-export([ report_partition/2
+        , dispatch_heal/3
+        , continue_heal/4
+        ]).
+
 %% gen_server Callbacks
 -export([ init/1
         , handle_call/3
@@ -40,13 +46,22 @@
 -record(state, {
           partitions :: list(node()),
           heartbeat  :: undefined | reference(),
-          autoheal   :: ekka_autoheal:autoheal(),
+          autoheal   :: undefined | ekka_autoheal:autoheal(),
           autoclean  :: ekka_autoclean:autoclean()
          }).
 
 -define(SERVER, ?MODULE).
 -define(CONFIRM_DELAY, 3000).
 -define(CONFIRM_RETRY_KEY, {?MODULE, confirm_retry}).
+-define(EPISODE_KEY, {?MODULE, partition_episode}).
+-define(RETRY_LOG_KEY, {?MODULE, retry_log}).
+-define(REPORTED_GEN_KEY, {?MODULE, reported_generation}).
+-define(LAST_REPORT_KEY, {?MODULE, last_report}).
+-define(REPORT_INFLIGHT_KEY, {?MODULE, report_inflight}).
+-define(RETRY_LOG_INTERVAL, 60000).
+-define(REPORT_TIMEOUT, 5000).
+-define(REPORT_CALL_TIMEOUT, 4000).
+-define(HEAL_CALL_TIMEOUT, 9000).
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(Monitor): " ++ Format, Args)).
 
@@ -69,6 +84,23 @@ cast(Node, Msg) ->
 run_after(Delay, Msg) ->
     erlang:send_after(Delay, ?SERVER, Msg).
 
+%% @private
+%% A report is accepted only when this monitor is the leader at processing time.
+%% The reply lets the reporter keep re-confirming until the partition clears.
+report_partition(Reporter, EventRef) ->
+    gen_server:call(?SERVER, {report_partition, Reporter, EventRef}, ?REPORT_CALL_TIMEOUT).
+
+%% @private
+%% The coordinator checks enabled/idle and registers its worker before replying.
+dispatch_heal(Minority, SplitView, Ref) ->
+    gen_server:call(?SERVER, {dispatch_heal, Minority, SplitView, Ref}, ?HEAL_CALL_TIMEOUT).
+
+%% @private
+%% Acknowledge a handoff only after the request is registered for this node.
+continue_heal(Targets, Excluded, Delay, Attempts) ->
+    gen_server:call(?SERVER, {continue_heal, Targets, Excluded, Delay, Attempts},
+                    ?HEAL_CALL_TIMEOUT).
+
 %%--------------------------------------------------------------------
 %% gen_server Callbacks
 %%--------------------------------------------------------------------
@@ -87,6 +119,51 @@ init([]) ->
 
 handle_call(partitions, _From, State = #state{partitions = Partitions}) ->
     {reply, Partitions, State};
+
+handle_call({report_partition, Reporter, EventRef}, _From,
+            State = #state{autoheal = Autoheal}) ->
+    case accept_report({report_partition, Reporter, EventRef}, Autoheal) of
+        {ok, Autoheal1} ->
+            {reply, {ok, generation()}, State#state{autoheal = Autoheal1}};
+        {error, Reason} ->
+            {reply, {error, Reason}, State}
+    end;
+
+handle_call({dispatch_heal, Minority, SplitView, Ref}, _From,
+            State = #state{autoheal = Autoheal}) ->
+    case autoheal_supports(start_heal_cluster, 3) of
+        true ->
+            case ekka_autoheal:start_heal_cluster(Minority, SplitView, ensure_autoheal(Autoheal)) of
+                {ok, Autoheal1} ->
+                    {reply, {ok, Ref}, State#state{autoheal = Autoheal1}};
+                {error, Reason} ->
+                    {reply, {error, Reason}, State}
+            end;
+        false ->
+            {reply, {error, unavailable}, State}
+    end;
+
+handle_call({continue_heal, Targets, Excluded, Delay, Attempts}, _From,
+            State = #state{autoheal = Autoheal}) ->
+    case autoheal_supports(start_continue_heal, 5) of
+        true ->
+            case ekka_autoheal:start_continue_heal(Targets, Excluded, Delay, Attempts, ensure_autoheal(Autoheal)) of
+                {ok, Autoheal1} ->
+                    {reply, ok, State#state{autoheal = Autoheal1}};
+                {error, Reason} ->
+                    {reply, {error, Reason}, State}
+            end;
+        false ->
+            {reply, {error, unavailable}, State}
+    end;
+
+handle_call({retained_reports, Reports, Receipt}, _From, State = #state{autoheal = Autoheal}) ->
+    case accept_report({retained_reports, Reports, Receipt}, Autoheal) of
+        {ok, Autoheal1} ->
+            {reply, {ok, self()}, State#state{autoheal = Autoheal1}};
+        {error, Reason} ->
+            {reply, {error, Reason}, State}
+    end;
 
 handle_call(Req, _From, State) ->
     ?LOG(error, "Unexpected call: ~p", [Req]),
@@ -145,17 +222,13 @@ handle_info({mnesia_system_event, {mnesia_up, Node}},
         false -> ok;
         true -> ekka_membership:partition_healed(Node)
     end,
-    %% If there was an anymmetric cluster partition, we might need more
-    %% autoheal iterations to completely bring the cluster back to normal.
-    case ekka_autoheal:enabled() of
-        {true, _} -> run_after(?CONFIRM_DELAY, confirm_partition);
-        false -> ignore
-    end,
     case lists:delete(Node, Partitions) of
         [] ->
+            erase(?LAST_REPORT_KEY),
             cancel_retry(),
             {noreply, State#state{partitions = []}};
         Remaining ->
+            maybe_resume_retry(Remaining),
             {noreply, State#state{partitions = Remaining}}
     end;
 
@@ -167,11 +240,11 @@ handle_info({mnesia_system_event, {inconsistent_database, Context, Node}},
             State = #state{partitions = Partitions}) ->
     ?LOG(critical, "Network partition detected from node ~s: ~p", [Node, Context]),
     ekka_membership:partition_occurred(Node),
-    case ekka_autoheal:enabled() of
-        {true, _} -> run_after(?CONFIRM_DELAY, confirm_partition);
-        false -> ignore
-    end,
-    {noreply, State#state{partitions = lists:usort([Node | Partitions])}};
+    NewPartitions = lists:usort([Node | Partitions]),
+    maybe_resume_retry(NewPartitions),
+    %% A fresh Mnesia event can arrive while the same peer is still listed.
+    put(?EPISODE_KEY, make_ref()),
+    {noreply, State#state{partitions = NewPartitions}};
 
 handle_info({mnesia_system_event, {mnesia_overload, Details}}, State) ->
     ?LOG(warning, "Mnesia overload: ~p", [Details]),
@@ -194,8 +267,7 @@ handle_info(confirm_partition, State = #state{partitions = []}) ->
     {noreply, State};
 
 handle_info(confirm_partition, State = #state{partitions = Partitions}) ->
-    confirm_partition(Partitions),
-    {noreply, State};
+    {noreply, confirm_partition(Partitions, State)};
 
 handle_info({autoheal, Msg}, State) ->
     {noreply, autoheal_handle_msg(Msg, State)};
@@ -206,6 +278,8 @@ handle_info(heartbeat, State) ->
                          true            -> ok
                       end
                   end, ekka_mnesia:cluster_nodes(all)),
+    %% A monitor reloaded over an existing partition may have lost its retry timer.
+    maybe_resume_retry(State#state.partitions),
     {noreply, ensure_heartbeat(State#state{heartbeat = undefined})};
 
 handle_info(Msg = {'EXIT', Pid, _Reason}, State = #state{autoheal = Autoheal}) ->
@@ -217,6 +291,18 @@ handle_info(Msg = {'EXIT', Pid, _Reason}, State = #state{autoheal = Autoheal}) -
 %% Autoclean Event.
 handle_info(autoclean, State = #state{autoclean = AutoClean}) ->
     {noreply, State#state{autoclean = ekka_autoclean:check(AutoClean)}};
+
+handle_info({report_result, Ref, Leader, EventRef, Partitions, Result},
+            State = #state{partitions = Current}) ->
+    case get(?REPORT_INFLIGHT_KEY) of
+        {Ref, _} -> _ = erase(?REPORT_INFLIGHT_KEY);
+        _ -> ok
+    end,
+    case Current =/= [] andalso EventRef =:= report_ref(Current) of
+        true -> handle_report_result(Leader, EventRef, Partitions, Result);
+        false -> ok
+    end,
+    {noreply, State};
 
 handle_info(Info, State) ->
     ?LOG(error, "Unexpected info: ~p", [Info]),
@@ -244,63 +330,201 @@ ensure_heartbeat(State) ->
 autoheal_handle_msg(Msg, State = #state{autoheal = Autoheal}) ->
     State#state{autoheal = ekka_autoheal:handle_msg(Msg, Autoheal)}.
 
-%% The leader may be temporarily unavailable when a partition is confirmed; keep
-%% re-confirming until the partitions are gone or the report is delivered.
-confirm_partition(Partitions) ->
+%% A report is accepted only while this node is the leader. The reporter keeps
+%% re-confirming until its local partition view clears, so a leader restart
+%% between acceptance and planning is covered by the next confirmation.
+accept_report(Msg, Autoheal) ->
+    case ekka_autoheal:enabled() of
+        false -> {error, disabled};
+        {true, _} ->
+            case ekka_membership:is_converged() andalso ekka_membership:leader() =:= node() of
+                true -> {ok, ekka_autoheal:handle_msg(Msg, ensure_autoheal(Autoheal))};
+                false -> {error, not_leader}
+            end
+    end.
+
+%% Autoheal can be enabled after the monitor was started; initialize it lazily
+%% instead of dropping the first reports.
+ensure_autoheal(undefined) -> ekka_autoheal:init();
+ensure_autoheal(Autoheal) -> Autoheal.
+
+%% The two modules are loaded in sequence during a hot upgrade.
+autoheal_supports(Function, Arity) ->
+    erlang:function_exported(ekka_autoheal, Function, Arity).
+
+generation() ->
+    case ekka_membership:local_member() of
+        #member{guid = Guid} -> {self(), Guid};
+        false -> {self(), undefined}
+    end.
+
+%% Keep re-confirming while a partition is observed. If the leader was
+%% restarted after accepting the report, the next confirmation reaches the
+%% current leader instead of being released prematurely.
+confirm_partition(Partitions, State) ->
     case ekka_autoheal:enabled() of
         false ->
             ?LOG(warning, "Autoheal is disabled, not reporting the partitions: ~p",
                  [Partitions]),
-            cancel_retry();
+            cancel_retry(),
+            State;
         {true, _} ->
-            Leader = ekka_membership:leader(),
-            case ekka_node:is_running(Leader, ekka) of
-                true  -> send_report(Leader, Partitions);
-                false -> schedule_retry(Partitions)
+            case ekka_membership:is_converged() of
+                false ->
+                    schedule_retry(Partitions, cluster_not_converged),
+                    State;
+                true ->
+                    case ekka_membership:leader() of
+                        Self when Self =:= node() ->
+                            confirm_local_report(Partitions, State);
+                        Leader ->
+                            %% The acknowledged report also checks that the receiver
+                            %% is still leader. Its result drives the next retry.
+                            start_report(Leader, Partitions),
+                            State
+                    end
             end
     end.
 
-send_report(Leader, Partitions) ->
-    case retry_pending() of
-        true ->
-            ?LOG(info, "Leader ~s is available again, reporting the partitions: ~p",
-                 [Leader, Partitions]);
-        false ->
+%% A self-report must not call this monitor synchronously.
+confirm_local_report(Partitions, State = #state{autoheal = Autoheal}) ->
+    EventRef = report_ref(Partitions),
+    case accept_report({report_partition, node(), EventRef}, Autoheal) of
+        {ok, Autoheal1} ->
+            log_delivered(node(), generation(), Partitions),
+            ensure_retry(),
+            State#state{autoheal = Autoheal1};
+        {error, Reason} ->
+            schedule_retry(Partitions, Reason),
+            State
+    end.
+
+%% The report RPC runs in a helper process: a monitor must not wait for another
+%% monitor's callback.
+start_report(Leader, Partitions) ->
+    Now = erlang:monotonic_time(millisecond),
+    InFlight = case get(?REPORT_INFLIGHT_KEY) of
+                   {_Ref, Started} when Now - Started > 10000 -> undefined;
+                   Other -> Other
+               end,
+    case InFlight of
+        undefined ->
+            EventRef = report_ref(Partitions),
+            Ref = make_ref(),
+            put(?REPORT_INFLIGHT_KEY, {Ref, Now}),
+            Self = self(),
+            _ = spawn(fun() ->
+                Result = rpc:call(Leader, ?MODULE, report_partition,
+                                  [node(), EventRef], ?REPORT_TIMEOUT),
+                Self ! {report_result, Ref, Leader, EventRef, Partitions, Result}
+            end);
+        _ ->
             ok
     end,
-    cancel_retry(),
-    cast(Leader, {report_partition, node()}).
+    ensure_retry(),
+    ok.
 
-schedule_retry(Partitions) ->
-    case retry_pending() of
-        true ->
-            ?LOG(debug, "Leader is still down, will retry to autoheal the partitions: ~p",
-                 [Partitions]);
-        false ->
-            ?LOG(critical, "Leader is down, cannot autoheal the partitions: ~p", [Partitions])
-    end,
+handle_report_result(Leader, EventRef, Partitions, Result) ->
+    case Result of
+        {ok, Generation} ->
+            log_delivered(Leader, Generation, Partitions),
+            ensure_retry();
+        {error, not_leader} ->
+            schedule_retry(Partitions, {not_leader, Leader});
+        {error, disabled} ->
+            schedule_retry(Partitions, autoheal_disabled);
+        {badrpc, {'EXIT', {undef, [{?MODULE, report_partition, _, _} | _]}}} ->
+            Generation = case ekka_membership:lookup_member(Leader) of
+                             #member{guid = G} -> G;
+                             false -> undefined
+                         end,
+            LegacyReport = {Leader, Generation, EventRef},
+            case get(?LAST_REPORT_KEY) of
+                LegacyReport -> ok;
+                _ ->
+                    put(?LAST_REPORT_KEY, LegacyReport),
+                    cast(Leader, {report_partition, node()})
+            end,
+            ensure_retry();
+        {badrpc, Reason} ->
+            schedule_retry(Partitions, {report_failed, Leader, Reason});
+        Other ->
+            schedule_retry(Partitions, {report_rejected, Leader, Other})
+    end.
+
+log_delivered(Leader, Generation, Partitions) ->
+    erase(?RETRY_LOG_KEY),
+    case get(?REPORTED_GEN_KEY) of
+        {Leader, Generation} ->
+            ok;
+        _ ->
+            put(?REPORTED_GEN_KEY, {Leader, Generation}),
+            ?LOG(info, "Leader ~s accepted the partition report: ~p", [Leader, Partitions])
+    end.
+
+report_ref(Partitions) ->
+    Guid = case ekka_membership:local_member() of
+               #member{guid = G} -> G;
+               false -> undefined
+           end,
+    {Guid, episode(), lists:usort(Partitions)}.
+
+episode() ->
+    case get(?EPISODE_KEY) of
+        undefined -> 0;
+        Episode -> Episode
+    end.
+
+schedule_retry(Partitions, Reason) ->
+    log_retry(Reason, Partitions),
     ensure_retry().
+
+%% Log the first occurrence and then at most once per interval for as long as
+%% the same condition persists.
+log_retry(Reason, Partitions) ->
+    Now = erlang:monotonic_time(millisecond),
+    Seen = case get(?RETRY_LOG_KEY) of
+               undefined -> #{};
+               Map -> Map
+           end,
+    case maps:get(Reason, Seen, undefined) of
+        undefined ->
+            put(?RETRY_LOG_KEY, Seen#{Reason => Now}),
+            ?LOG(critical, "Cannot report the partitions ~p (~0p); retrying",
+                 [Partitions, Reason]);
+        Last when Now - Last >= ?RETRY_LOG_INTERVAL ->
+            put(?RETRY_LOG_KEY, Seen#{Reason => Now}),
+            ?LOG(warning, "Still cannot report the partitions ~p (~0p); retrying",
+                 [Partitions, Reason]);
+        _ ->
+            ?LOG(debug, "Cannot report the partitions ~p (~0p); retrying",
+                 [Partitions, Reason])
+    end.
 
 %% Retries are tracked in the process dictionary so that #state{} keeps its shape:
 %% Ekka is hot-upgraded by load_module only, without code_change.
-retry_pending() ->
-    get(?CONFIRM_RETRY_KEY) =/= undefined.
-
 ensure_retry() ->
     case get(?CONFIRM_RETRY_KEY) of
         undefined ->
-            start_retry();
+            start_retry(),
+            started;
         Ref ->
             case erlang:read_timer(Ref) of
-                false -> start_retry();
+                false -> start_retry(), started;
                 _ -> ok
             end
-    end,
-    ok.
+    end.
 
 start_retry() ->
     Ref = erlang:start_timer(?CONFIRM_DELAY, self(), confirm_partition),
     put(?CONFIRM_RETRY_KEY, Ref).
+
+maybe_resume_retry([]) -> ok;
+maybe_resume_retry(_Partitions) ->
+    case {get(?CONFIRM_RETRY_KEY), ekka_autoheal:enabled()} of
+        {undefined, {true, _}} -> ensure_retry();
+        _ -> ok
+    end.
 
 cancel_retry() ->
     case get(?CONFIRM_RETRY_KEY) of
@@ -310,4 +534,7 @@ cancel_retry() ->
             _ = erlang:cancel_timer(Ref),
             _ = erase(?CONFIRM_RETRY_KEY),
             ok
-    end.
+    end,
+    _ = erase(?RETRY_LOG_KEY),
+    _ = erase(?REPORTED_GEN_KEY),
+    ok.

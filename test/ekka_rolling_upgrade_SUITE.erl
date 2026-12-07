@@ -120,8 +120,8 @@ t_forward_after_last_upgrade(Config) ->
     ok = rpc:call(B, ekka, callback, [reboot, fun() -> Test ! {healed, node(), ekka:start()}, ok end]),
     ok = rpc:call(C, supervisor, terminate_child, [ekka_sup, ekka_node_monitor]),
     ok = rpc:call(C, meck, new, [ekka_autoheal, [passthrough, no_link]]),
-    ok = rpc:call(C, meck, expect, [ekka_autoheal, accept_retained_reports, fun(Reports) ->
-        Result = meck:passthrough([Reports]),
+    ok = rpc:call(C, meck, expect, [ekka_autoheal, accept_retained_reports, fun(Reports, Receipt) ->
+        Result = meck:passthrough([Reports, Receipt]),
         Test ! {forwarded, Reports, Result},
         Result
     end]),
@@ -130,7 +130,7 @@ t_forward_after_last_upgrade(Config) ->
     after 10000 -> ct:fail(missing_refusal)
     end,
     {ok, _} = rpc:call(C, supervisor, restart_child, [ekka_sup, ekka_node_monitor]),
-    receive {forwarded, [B], ok} -> ok after 10000 -> ct:fail(report_lost) end,
+    receive {forwarded, [B], {ok, _}} -> ok after 10000 -> ct:fail(report_lost) end,
     receive {healed, B, ok} -> ok after 10000 -> ct:fail(reporter_not_healed) end.
 
 %% Every member reports. A confirms the Mnesia restart, but its Ekka monitor

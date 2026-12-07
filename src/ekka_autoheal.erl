@@ -22,8 +22,11 @@
         , enabled/0
         , proc/1
         , handle_msg/2
+        , start_heal_cluster/3
+        , start_continue_heal/5
         , continue_heal/4
         , accept_retained_reports/1
+        , accept_retained_reports/2
         ]).
 
 -ifdef(TEST).
@@ -37,6 +40,9 @@
 -define(RECHECK_REPORTS_KEY, {?MODULE, recheck_reports}).
 -define(WORKER_FAILED_KEY, {?MODULE, worker_failed}).
 -define(WORKER_KEY, {?MODULE, worker}).
+-define(ACCEPTED_REPORTS_KEY, {?MODULE, accepted_reports}).
+-define(PLANNER_LOG_KEY, {?MODULE, planner_log}).
+-define(PLANNER_LOG_INTERVAL, 60000).
 %% Older workers only subtract exclusions from node lists, so the marker is safe to forward.
 -define(REPORTED_HEAL, {?MODULE, reported_heal}).
 
@@ -51,6 +57,9 @@
 %% A heal request is re-confirmed (membership view re-read, heal plan recomputed) at most
 %% this many times when the membership guard rejects it.
 -define(HEAL_ATTEMPTS, 3).
+
+%% A coordinator has time to answer even while it is finishing a planner run.
+-define(DISPATCH_TIMEOUT, 12000).
 
 init() ->
     case enabled() of
@@ -72,32 +81,40 @@ proc(#autoheal{proc = Proc}) -> Proc.
 handle_msg(Msg, undefined) ->
     ?LOG(error, "Autoheal not enabled! Unexpected msg: ~p", [Msg]), undefined;
 
-handle_msg({report_partition, Node}, Autoheal = #autoheal{proc = Proc})
-    when Proc =/= undefined ->
-    retain_report(Node),
-    Autoheal;
-
-handle_msg({report_partition, Node}, Autoheal = #autoheal{delay = Delay}) ->
-    case ekka_membership:leader() =:= node() of
-        true ->
-            schedule_planner(Delay, Autoheal#autoheal{role = leader});
+handle_msg({report_partition, Node, EventRef}, Autoheal) ->
+    case accepted_event(Node, EventRef) of
+        true -> Autoheal;
         false ->
-            ?LOG(critical, "I am not leader, but received partition report from ~s", [Node]),
+            mark_event(Node, EventRef),
+            handle_msg({report_partition, Node}, Autoheal)
+    end;
+
+handle_msg({report_partition, _Node}, Autoheal = #autoheal{proc = undefined, delay = Delay}) ->
+    ensure_planner(Delay, Autoheal);
+handle_msg({report_partition, Node}, Autoheal = #autoheal{delay = Delay}) ->
+    case get(?WORKER_KEY) of
+        dispatch -> ensure_planner(Delay, Autoheal);
+        _ ->
+            retain_report(Node),
             Autoheal
     end;
 
-handle_msg({retained_reports, Reports}, Autoheal = #autoheal{proc = undefined, delay = Delay}) ->
+handle_msg({retained_reports, Reports, _Receipt}, Autoheal) ->
+    handle_msg({retained_reports, Reports}, Autoheal);
+
+handle_msg({retained_reports, Reports}, Autoheal = #autoheal{proc = Proc, delay = Delay}) ->
     retain_reports(Reports),
-    case ekka_membership:leader() =:= node() of
-        true ->
-            schedule_planner(0, Autoheal);
-        false ->
-            %% Two nodes can disagree about leadership while their views converge.
-            schedule_planner(max(1000, Delay), Autoheal)
+    case Proc of
+        undefined ->
+            case is_leader() of
+                true -> ensure_planner(0, Autoheal);
+                false -> ensure_planner(max(1000, Delay), Autoheal)
+            end;
+        _ when Reports =:= [] ->
+            ensure_planner(Delay, Autoheal);
+        _ ->
+            Autoheal
     end;
-handle_msg({retained_reports, Reports}, Autoheal) ->
-    retain_reports(Reports),
-    Autoheal;
 
 handle_msg({create_splitview, Node}, Autoheal = #autoheal{timer = undefined})
   when Node =:= node() ->
@@ -106,21 +123,12 @@ handle_msg({create_splitview, Node}, Autoheal = #autoheal{delay = Delay, proc = 
   when Node =:= node(), Proc =/= undefined ->
     ?LOG(info, "Deferring a heal planner run until the heal in progress finishes", []),
     schedule_planner(Delay, Autoheal);
-handle_msg({create_splitview, Node}, Autoheal = #autoheal{delay = Delay})
+handle_msg({create_splitview, Node}, Autoheal)
   when Node =:= node() ->
-    case ekka_membership:is_all_alive() of
-        true ->
-            case read_split_view() of
-                {ok, SplitView} ->
-                    Recheck = erlang:erase(?RECHECK_REPORTS_KEY),
-                    plan_after_recheck(SplitView, take_pending(), Delay, cancel_planner(Autoheal), Recheck);
-                {error, Reason} ->
-                    log_planner_wait({view_unavailable, Reason}),
-                    schedule_planner(Delay, Autoheal)
-            end;
+    case enabled() of
         false ->
-            log_planner_wait(members_unreachable),
-            schedule_planner(Delay, Autoheal)
+            schedule_planner(max(3000, Autoheal#autoheal.delay), Autoheal);
+        {true, _} -> plan_split_view(Autoheal)
     end;
 
 handle_msg(Msg = {create_splitview, _Node}, Autoheal) ->
@@ -140,36 +148,58 @@ handle_msg({heal_partition, SplitView}, Autoheal = #autoheal{proc = undefined, d
             Autoheal#autoheal{role = coordinator, proc = Proc}
     end;
 
-handle_msg({heal_cluster, Minority, SplitView},
-           Autoheal = #autoheal{proc = undefined, delay = Delay}) ->
-    remember_worker(normal),
-    Proc = spawn_link(fun() -> worker_result(fun() -> heal_cluster(Minority, SplitView, Delay) end) end),
-    Autoheal#autoheal{role = coordinator, proc = Proc};
+handle_msg({heal_cluster, Minority, SplitView}, Autoheal) ->
+    case start_heal_cluster(Minority, SplitView, Autoheal) of
+        {ok, Autoheal1} ->
+            Autoheal1;
+        {error, busy} ->
+            ?LOG(info, "Ignoring a heal request while another heal is in progress", []),
+            Autoheal;
+        {error, disabled} ->
+            ?LOG(error, "Autoheal is disabled, cannot start a heal", []),
+            Autoheal
+    end;
 
-handle_msg({heal_cluster, _Minority, _SplitView}, Autoheal = #autoheal{proc = _Proc}) ->
-    ?LOG(info, "Ignoring a heal request while another heal is in progress", []),
-    Autoheal;
-
-handle_msg({continue_heal, Nodes, Excluded, Delay, Attempts},
-           Autoheal = #autoheal{proc = undefined}) ->
-    remember_worker(normal),
-    Proc = spawn_link(fun() -> worker_result(fun() -> heal_nodes(Nodes, Excluded, Delay, Attempts) end) end),
-    Autoheal#autoheal{role = coordinator, proc = Proc};
-
-handle_msg({continue_heal, _, _, _, _}, Autoheal) ->
-    ?LOG(info, "Ignoring a heal request while another heal is in progress", []),
-    Autoheal;
+handle_msg({continue_heal, Nodes, Excluded, Delay, Attempts}, Autoheal) ->
+    case start_continue_heal(Nodes, Excluded, Delay, Attempts, Autoheal) of
+        {ok, Autoheal1} ->
+            Autoheal1;
+        {error, busy} ->
+            ?LOG(info, "Ignoring a heal request while another heal is in progress", []),
+            Autoheal;
+        {error, disabled} ->
+            ?LOG(error, "Autoheal is disabled, cannot continue a heal", []),
+            Autoheal
+    end;
 
 handle_msg({heal_partition, SplitView}, Autoheal = #autoheal{proc = _Proc}) ->
     ?LOG(info, "Ignoring a heal request while another heal is in progress: ~p", [SplitView]),
     Autoheal;
 
+handle_msg({starting_heal, Pid}, Autoheal = #autoheal{proc = Pid}) ->
+    remember_worker(normal),
+    Autoheal;
 handle_msg({worker_failed, Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
     erlang:put(?WORKER_FAILED_KEY, {error, Reason}),
     Autoheal;
 handle_msg({worker_failed, _Pid, _Reason}, Autoheal) ->
     Autoheal;
+handle_msg({'EXIT', Pid, {dispatch_result, Result}}, Autoheal = #autoheal{proc = Pid}) ->
+    _ = take_worker(),
+    after_dispatch(Result, Autoheal#autoheal{proc = undefined});
+handle_msg({retry_forward, Reports}, Autoheal = #autoheal{delay = Delay}) ->
+    retain_reports(Reports),
+    ensure_planner(Delay, Autoheal);
 handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
+    finish_worker(normal, Autoheal);
+handle_msg({'EXIT', Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
+    finish_worker(Reason, Autoheal);
+
+handle_msg(Msg, Autoheal) ->
+    ?LOG(critical, "Unexpected msg: ~p", [Msg, Autoheal]),
+    Autoheal.
+
+finish_worker(normal, Autoheal) ->
     Autoheal1 = Autoheal#autoheal{proc = undefined},
     Kind = take_worker(),
     case {Kind, take_worker_failed()} of
@@ -186,17 +216,48 @@ handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
         {_, false} ->
             resume_after_heal(Autoheal1)
     end;
-handle_msg({'EXIT', Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
+finish_worker(Reason, Autoheal) ->
     ?LOG(critical, "Autoheal process crashed: ~p", [Reason]),
     _ = take_worker_failed(),
-    _ = take_worker(),
-    warn_pending_reports({worker_exit, Reason}),
-    _Retry = ekka_node_monitor:run_after(1000, confirm_partition),
-    cancel_planner(Autoheal#autoheal{proc = undefined});
+    Idle = Autoheal#autoheal{proc = undefined},
+    case take_worker() of
+        preparing_heal ->
+            schedule_planner(Autoheal#autoheal.delay, Idle);
+        _ ->
+            warn_pending_reports({worker_exit, Reason}),
+            cancel_planner(Idle)
+    end.
 
-handle_msg(Msg, Autoheal) ->
-    ?LOG(critical, "Unexpected msg: ~p", [Msg, Autoheal]),
-    Autoheal.
+start_heal_cluster(_Minority, _SplitView, #autoheal{proc = Proc}) when Proc =/= undefined ->
+    {error, busy};
+start_heal_cluster(_Minority, _SplitView, undefined) ->
+    {error, disabled};
+start_heal_cluster(Minority, SplitView, Autoheal = #autoheal{delay = Delay}) ->
+    case enabled() of
+        false -> {error, disabled};
+        {true, _} ->
+            Monitor = self(),
+            remember_worker(preparing_heal),
+            Proc = spawn_link(fun() ->
+                worker_result(fun() -> heal_cluster(Monitor, Minority, SplitView, Delay) end)
+            end),
+            {ok, Autoheal#autoheal{role = coordinator, proc = Proc}}
+    end.
+
+start_continue_heal(_Targets, _Excluded, _Delay, _Attempts, undefined) ->
+    {error, disabled};
+start_continue_heal(Targets, Excluded, Delay, Attempts,
+                    Autoheal = #autoheal{proc = Proc}) ->
+    case enabled() of
+        false -> {error, disabled};
+        {true, _} when Proc =:= undefined ->
+            remember_worker(normal),
+            Worker = spawn_link(fun() ->
+                worker_result(fun() -> heal_nodes(Targets, Excluded, Delay, Attempts) end)
+            end),
+            {ok, Autoheal#autoheal{role = coordinator, proc = Worker}};
+        {true, _} -> {error, busy}
+    end.
 
 find_split_view(Nodes, Views) ->
     ClusterView = lists:zipwith(
@@ -245,12 +306,31 @@ find_heal_plan([{_Node, R0, P0} | Rest]) ->
 find_heal_plan([]) ->
     {}.
 
-plan_after_view(SplitView, [], Delay, Autoheal) ->
-    plan_heal(SplitView, [], Delay, Autoheal);
+plan_split_view(Autoheal = #autoheal{delay = Delay}) ->
+    case ekka_membership:all_alive() of
+        true ->
+            case read_split_view() of
+                {ok, SplitView} ->
+                    clear_planner_log(),
+                    Recheck = erlang:erase(?RECHECK_REPORTS_KEY),
+                    plan_after_recheck(SplitView, take_pending(), Delay,
+                                       cancel_planner(Autoheal), Recheck);
+                {error, Reason} ->
+                    log_planner_wait({view_unavailable, Reason}),
+                    schedule_planner(Delay, Autoheal)
+            end;
+        {false, Missing} ->
+            log_planner_wait({members_unreachable, lists:sort(Missing)}),
+            schedule_planner(Delay, Autoheal)
+    end.
+
 plan_after_view(SplitView, Reports, Delay, Autoheal) ->
-    case ekka_membership:leader() of
+    case planner_leader() of
         Leader when Leader =:= node() ->
             plan_heal(SplitView, Reports, Delay, Autoheal);
+        undefined ->
+            retain_reports(Reports),
+            schedule_planner(Delay, Autoheal);
         Leader ->
             forward_reports(Leader, Reports, Autoheal)
     end.
@@ -261,16 +341,80 @@ plan_after_view(SplitView, Reports, Delay, Autoheal) ->
 plan_heal(SplitView, PendingReports, Delay, Autoheal) ->
     case find_heal_plan(SplitView) of
         {Candidates = [_ | _], Minority} ->
-            %% Non-empty list of candidates, choose a coordinator.
-            CoordNode = pick_coordinator(Candidates),
-            ekka_node_monitor:cast(CoordNode, {heal_cluster, Minority, SplitView}),
-            Autoheal;
+            case pick_coordinator(Candidates) of
+                undefined ->
+                    retain_reports(PendingReports),
+                    schedule_planner(Delay, Autoheal);
+                First ->
+                    dispatch_heal([First | Candidates -- [First]], Minority, SplitView,
+                                  PendingReports, Delay, Autoheal)
+            end;
         {[], Cluster} ->
             %% It's very unlikely but possible to have empty list of candidates.
-            ekka_node_monitor:cast(node(), {heal_cluster, Cluster, SplitView}),
-            Autoheal;
+            start_heal_or_retry(Cluster, SplitView, PendingReports, Delay, Autoheal);
         {} ->
             heal_reported_nodes(PendingReports, Delay, Autoheal)
+    end.
+
+start_heal_or_retry(Minority, SplitView, Pending, Delay, Autoheal) ->
+    case start_heal_cluster(Minority, SplitView, Autoheal) of
+        {ok, Autoheal1} ->
+            Autoheal1;
+        {error, Reason} ->
+            ?LOG(warning, "Cannot start a heal on this node (~p); retrying", [Reason]),
+            retain_reports(Pending),
+            schedule_planner(Delay, Autoheal)
+    end.
+
+dispatch_heal([], Minority, _SplitView, Pending, Delay, Autoheal) ->
+    ?LOG(warning, "No coordinator is available for the heal of ~p; retrying", [Minority]),
+    retain_reports(Pending),
+    schedule_planner(Delay, Autoheal);
+dispatch_heal([Self | _], Minority, SplitView, Pending, Delay, Autoheal) when Self =:= node() ->
+    start_heal_or_retry(Minority, SplitView, Pending, Delay, Autoheal);
+dispatch_heal([Coord | Rest], Minority, SplitView, Pending, Delay, Autoheal) ->
+    dispatch_worker(fun() ->
+        case request_heal(Coord, Minority, SplitView) of
+            busy -> {retry_dispatch, [], Minority, SplitView, Pending, Delay};
+            retry -> {retry_dispatch, Rest, Minority, SplitView, Pending, Delay};
+            Result -> Result
+        end
+    end, Autoheal).
+
+dispatch_worker(Fun, Autoheal) ->
+    remember_worker(dispatch),
+    Pid = spawn_link(fun() -> exit({dispatch_result, Fun()}) end),
+    Autoheal#autoheal{proc = Pid}.
+
+after_dispatch({retry_dispatch, Rest, Minority, View, Pending, Delay}, Autoheal) ->
+    dispatch_heal(Rest, Minority, View, Pending, Delay, Autoheal);
+after_dispatch({retry_reported, [], Reports, Delay}, Autoheal) ->
+    retain_reports(Reports),
+    schedule_planner(Delay, Autoheal);
+after_dispatch({retry_reported, Candidates, Reports, Delay}, Autoheal) ->
+    start_reported_heal(Candidates, Reports, Delay, Autoheal);
+after_dispatch(ok, Autoheal) ->
+    resume_after_heal(Autoheal);
+after_dispatch(unknown, Autoheal) ->
+    drop_pending("the dispatch outcome is unknown"),
+    cancel_planner(Autoheal).
+
+request_heal(Coord, Minority, SplitView) ->
+    Ref = make_ref(),
+    case rpc:call(Coord, ekka_node_monitor, dispatch_heal, [Minority, SplitView, Ref],
+                  ?DISPATCH_TIMEOUT) of
+        {ok, Ref} -> ok;
+        {error, busy} -> busy;
+        {error, disabled} -> retry;
+        {error, unavailable} -> retry;
+        {badrpc, {'EXIT', {undef, [{ekka_node_monitor, dispatch_heal, _, _} | _]}}} ->
+            ekka_node_monitor:cast(Coord, {heal_cluster, Minority, SplitView}),
+            ok;
+        {badrpc, {'EXIT', {noproc, _}}} -> retry;
+        Error ->
+            ?LOG(critical, "Unconfirmed heal of ~p on ~s (~0p); waiting for a new partition event",
+                 [Minority, Coord, Error]),
+            unknown
     end.
 
 resume_after_heal(Autoheal) ->
@@ -278,11 +422,13 @@ resume_after_heal(Autoheal) ->
         [] ->
             Autoheal;
         Pending ->
-            case ekka_membership:leader() of
+            case planner_leader() of
                 Leader when Leader =:= node() ->
                     ?LOG(info, "Heal worker exited; planning again for retained report(s): ~p",
                          [Pending]),
                     schedule_planner(0, Autoheal);
+                undefined ->
+                    schedule_planner(max(1000, Autoheal#autoheal.delay), Autoheal);
                 Leader ->
                     forward_reports(Leader, take_pending(), cancel_planner(Autoheal))
             end
@@ -296,8 +442,9 @@ recheck_after_peer_heal(B, Autoheal) ->
             retain_reports(Other),
             resume_after_heal(Autoheal);
         _ ->
-            Autoheal1 = case ekka_membership:leader() of
-                Leader when Leader =/= A, Other =/= [] -> forward_reports(Leader, Other, Autoheal);
+            Autoheal1 = case planner_leader() of
+                Leader when Leader =/= undefined, Leader =/= A, Other =/= [] ->
+                    forward_reports(Leader, Other, Autoheal);
                 _ ->
                     retain_reports(Other),
                     Autoheal
@@ -313,11 +460,18 @@ plan_after_recheck([], Pending, Delay, Autoheal, {Reports, _}) ->
          "only triggered a recheck. Verify cross-node MQTT delivery in both directions.", [Reports]),
     plan_after_view([], Pending, Delay, Autoheal);
 plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _}) ->
-    case ekka_membership:leader() of
+    case planner_leader() of
         Leader when Leader =:= node() ->
             ?LOG(warning, "Autoheal on ~p is planning a heal after peer recovery. "
                  "Partition reports from ~0p, split view: ~0p", [Leader, Reports, SplitView]),
             plan_heal(SplitView, Pending, Delay, Autoheal);
+        undefined ->
+            ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because the "
+                 "leader is not known yet. Partition reports from ~0p, split view: ~0p",
+                 [node(), Reports, SplitView]),
+            erlang:put(?RECHECK_REPORTS_KEY, {Reports, undefined}),
+            retain_reports(Pending),
+            schedule_planner(Delay, Autoheal);
         Leader ->
             ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because ~p is leader. "
                  "Partition reports from ~0p, split view: ~0p", [node(), Leader, Reports, SplitView]),
@@ -336,33 +490,89 @@ log_planner_wait(Reason) ->
                  "Partition reports from ~0p, reason: ~0p", [Reports, Reason]),
             erlang:put(?RECHECK_REPORTS_KEY, {Reports, Reason});
         undefined ->
-            case Reason of
-                {view_unavailable, Error} ->
-                    ?LOG(warning, "Could not read the cluster view for autoheal: ~p", [Error]);
-                members_unreachable -> ok
-            end
+            log_planner_block(Reason)
     end.
 
-forward_reports(Leader, Reports, Autoheal = #autoheal{delay = Delay}) ->
-    ?LOG(info, "Forwarding retained partition reports ~p to the leader ~s", [Reports, Leader]),
+%% Report the first occurrence and then at most once per interval for the same
+%% blocking reason. A changed reason or missing set is a new entry.
+log_planner_block(Reason) ->
+    Now = erlang:monotonic_time(millisecond),
+    Seen = case erlang:get(?PLANNER_LOG_KEY) of
+               undefined -> #{};
+               Map -> Map
+           end,
+    case maps:get(Reason, Seen, undefined) of
+        undefined ->
+            erlang:put(?PLANNER_LOG_KEY, Seen#{Reason => Now}),
+            ?LOG(warning, planner_block_message(), [Reason]);
+        Last when Now - Last >= ?PLANNER_LOG_INTERVAL ->
+            erlang:put(?PLANNER_LOG_KEY, Seen#{Reason => Now}),
+            ?LOG(warning, planner_block_message(), [Reason]);
+        _ ->
+            ok
+    end.
+
+planner_block_message() ->
+    "Autoheal planner is blocked (partition-report retries continue separately): ~0p".
+
+clear_planner_log() ->
+    _ = erlang:erase(?PLANNER_LOG_KEY),
+    ok.
+
+forward_reports(Leader, Reports, Autoheal) ->
+    Monitor = self(),
+    spawn(fun() -> deliver_reports(Monitor, Leader, Reports) end),
+    Autoheal.
+
+deliver_reports(Monitor, Leader, Reports) ->
+    case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports, undefined], 10000) of
+        {ok, Receiver} when is_pid(Receiver) -> ok;
+        {error, Reason} when Reason =:= not_leader orelse Reason =:= disabled orelse
+                             Reason =:= unavailable orelse Reason =:= monitor_not_ready ->
+            Monitor ! {autoheal, {retry_forward, Reports}};
+        {badrpc, {'EXIT', {undef, [{?MODULE, accept_retained_reports, _, _} | _]}}} ->
+            case legacy_forward(Leader, Reports) of
+                ok -> ok;
+                {error, monitor_not_ready} ->
+                    Monitor ! {autoheal, {retry_forward, Reports}};
+                Error -> warn_forward(Leader, Reports, Error)
+            end;
+        Error ->
+            warn_forward(Leader, Reports, Error)
+    end.
+
+warn_forward(Leader, Reports, Reason) ->
+    ?LOG(critical, "Consumption of partition reports ~p on ~s is unconfirmed (~0p). "
+                   "Verify cluster membership and cross-node delivery.", [Reports, Leader, Reason]).
+
+legacy_forward(Leader, Reports) ->
     case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports], 5000) of
         ok ->
-            Autoheal;
+            ok;
         {error, monitor_not_ready} ->
-            retain_reports(Reports),
-            schedule_planner(max(1000, Delay), Autoheal);
+            {error, monitor_not_ready};
         {badrpc, {'EXIT', {undef, [{?MODULE, accept_retained_reports, _, _} | _]}}} ->
+            Hints = case Reports of [] -> [node()]; _ -> Reports end,
             lists:foreach(fun(Node) ->
                 ekka_node_monitor:cast(Leader, {report_partition, Node})
-            end, Reports),
-            Autoheal;
+            end, Hints),
+            ok;
         Error ->
-            ?LOG(warning, "Could not confirm delivery of retained reports to ~s: ~p", [Leader, Error]),
-            Autoheal
+            {error, Error}
     end.
 
 accept_retained_reports(Reports) when is_list(Reports) ->
     send_to_monitor({retained_reports, Reports}).
+
+%% New senders use this entry so that delivery is acknowledged only after the
+%% receiver has recorded the reports. Keep the receipt argument for compatibility.
+accept_retained_reports(Reports, Receipt) when is_list(Reports) ->
+    try
+        gen_server:call(ekka_node_monitor, {retained_reports, Reports, Receipt}, 9000)
+    catch
+        exit:{timeout, _} -> {error, timeout};
+        exit:{noproc, _} -> {error, monitor_not_ready}
+    end.
 
 heal_reported_nodes([], _Delay, Autoheal) ->
     Autoheal;
@@ -397,18 +607,23 @@ start_reported_heal([], Reports, Delay, Autoheal) ->
             Autoheal#autoheal{role = coordinator, proc = Proc}
     end;
 start_reported_heal(Candidates, Reports, Delay, Autoheal) ->
-    Coordinator = pick_coordinator(Candidates),
-    case Coordinator =:= node() of
-        true ->
+    case pick_coordinator(Candidates) of
+        undefined ->
+            ?LOG(warning, "No known coordinator can take the reported-node heal ~p; retrying",
+                 [Reports]),
+            retain_reports(Reports),
+            schedule_planner(Delay, Autoheal);
+        Coordinator when Coordinator =:= node() ->
             handle_msg({continue_heal, Reports, [?REPORTED_HEAL], Delay, ?HEAL_ATTEMPTS}, Autoheal);
-        false ->
+        Coordinator ->
             ?LOG(info, "Delegating the reported-node heal to ~s: ~p", [Coordinator, Reports]),
-            case request_handoff(Coordinator, Reports, [?REPORTED_HEAL], Delay, ?HEAL_ATTEMPTS) of
-                unavailable ->
-                    start_reported_heal(Candidates -- [Coordinator], Reports, Delay, Autoheal);
-                _ ->
-                    Autoheal
-            end
+            dispatch_worker(fun() ->
+                case request_handoff(Coordinator, Reports, [?REPORTED_HEAL], Delay, ?HEAL_ATTEMPTS) of
+                    unavailable -> {retry_reported, Candidates -- [Coordinator], Reports, Delay};
+                    ok -> ok;
+                    {error, _} -> unknown
+                end
+            end, Autoheal)
     end.
 
 heal_peers_then_handoff(Peers, Delay) ->
@@ -468,9 +683,16 @@ request_handoff(Coordinator, Targets, Excluded, Delay, Attempts) ->
     end.
 
 request_handoff(Coordinator, [Targets | _] = Args, Tries) ->
-    case rpc:call(Coordinator, ?MODULE, continue_heal, Args, 5000) of
+    case rpc:call(Coordinator, ?MODULE, continue_heal, Args, 10000) of
         ok ->
             ok;
+        {error, disabled} ->
+            ?LOG(warning, "Autoheal on ~s is disabled, cannot take the handoff", [Coordinator]),
+            unavailable;
+        {error, busy} ->
+            unavailable;
+        {error, unavailable} ->
+            unavailable;
         {error, monitor_not_ready} when Tries > 1 ->
             %% The peer acknowledged its heal before its Ekka supervisor started.
             %% It explicitly declined the handoff, so resending is safe.
@@ -481,8 +703,14 @@ request_handoff(Coordinator, [Targets | _] = Args, Tries) ->
         {badrpc, {'EXIT', {undef, [{?MODULE, continue_heal, _, _} | _]}}} ->
             ?LOG(warning, "Node ~s does not support autoheal handoff", [Coordinator]),
             unavailable;
+        {badrpc, {'EXIT', {noproc, _}}} ->
+            unavailable;
+        {badrpc, Reason} ->
+            ?LOG(critical, "Unconfirmed autoheal handoff of ~p to ~s: ~0p. "
+                           "Waiting for a new partition event.", [Targets, Coordinator, Reason]),
+            {error, {badrpc, Reason}};
         Error ->
-            ?LOG(critical, "Unconfirmed autoheal handoff of ~p to ~s: ~p. "
+            ?LOG(critical, "Unconfirmed autoheal handoff of ~p to ~s: ~0p. "
                            "Waiting for a new partition event.", [Targets, Coordinator, Error]),
             {error, Error}
     end.
@@ -493,11 +721,13 @@ pick_coordinator(Candidates) ->
         false -> ekka_membership:coordinator(Candidates)
     end.
 
-heal_cluster(Minority, SplitView, Delay) ->
+heal_cluster(Monitor, Minority, SplitView, Delay) ->
     ?tp(critical, "Healing cluster partition", #{
         need_reboot => Minority,
         split_view => SplitView
     }),
+    %% Signals from this worker reach the monitor before its exit signal.
+    Monitor ! {autoheal, {starting_heal, self()}},
     Targets = Minority -- [node()],
     case Targets of
         [C] -> heal_nodes(Targets, [], Delay, ?HEAL_ATTEMPTS, C);
@@ -614,8 +844,8 @@ peer_recovery_status(B, C, Nodes) ->
         Other -> Other
     end.
 
-check_recovery_view(Node, C, Nodes, {Running, Stopped} = View) ->
-    case valid_view(Node, View) andalso lists:sort(Running ++ Stopped) =:= Nodes of
+check_recovery_view(Node, C, Nodes, {_Running, Stopped} = View) ->
+    case valid_view(Node, View, Nodes) of
         true ->
             case lists:member(C, Stopped) of
                 true -> ok;
@@ -710,11 +940,12 @@ retry_heal(State = {Failed, Excluded, RecoveryTarget}, Delay, Attempts) ->
 
 dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget) ->
     Targets = Minority -- Excluded,
-    case {Targets, lists:member(node(), Minority), Candidates} of
+    case {Targets, lists:member(node(), Minority), pick_coordinator(Candidates)} of
         {[], _, _} ->
             ok;
-        {_, true, [_ | _]} ->
-            Coordinator = pick_coordinator(Candidates),
+        {_, true, undefined} ->
+            heal_nodes(Targets -- [node()], Excluded, Delay, Attempts, RecoveryTarget);
+        {_, true, Coordinator} ->
             case request_handoff(Coordinator, Targets, Excluded, Delay, Attempts) of
                 unavailable ->
                     heal_nodes(Targets -- [node()], Excluded, Delay, Attempts, RecoveryTarget);
@@ -726,7 +957,15 @@ dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget) 
     end.
 
 continue_heal(Targets, Excluded, Delay, Attempts) ->
-    send_to_monitor({continue_heal, Targets, Excluded, Delay, Attempts}).
+    try
+        case erlang:function_exported(ekka_node_monitor, continue_heal, 4) of
+            true -> ekka_node_monitor:continue_heal(Targets, Excluded, Delay, Attempts);
+            false -> {error, unavailable}
+        end
+    catch
+        exit:{timeout, _} -> {error, timeout};
+        exit:{noproc, _} -> {error, monitor_not_ready}
+    end.
 
 send_to_monitor(Message) ->
     case whereis(ekka_node_monitor) of
@@ -744,10 +983,10 @@ retryable({error, {guard_refused, Reason}}) -> ekka_mnesia:transient_refusal(Rea
 retryable(_) -> false.
 
 read_split_view() ->
-    Nodes = ekka_mnesia:cluster_nodes(all),
+    Nodes = lists:sort(ekka_mnesia:cluster_nodes(all)),
     case rpc:multicall(Nodes, ekka_mnesia, cluster_view, [], 30000) of
         {Views, []} when length(Views) =:= length(Nodes) ->
-            case [N || {N, View} <- lists:zip(Nodes, Views), not valid_view(N, View)] of
+            case [N || {N, View} <- lists:zip(Nodes, Views), not valid_view(N, View, Nodes)] of
                 [] -> {ok, find_split_view(Nodes, Views)};
                 Invalid -> {error, {invalid_cluster_views, Invalid}}
             end;
@@ -755,11 +994,14 @@ read_split_view() ->
             {error, {cluster_view_unavailable, BadNodes}}
     end.
 
-valid_view(Node, {Running, Stopped}) ->
+%% Every view must cover exactly the planner's members: no missing, extra, or
+%% duplicate nodes. Otherwise a partial view could be mistaken for a split.
+valid_view(Node, {Running, Stopped}, Nodes) ->
     is_node_list(Running) andalso is_node_list(Stopped) andalso
         lists:member(Node, Running) andalso
-        ordsets:is_disjoint(ordsets:from_list(Running), ordsets:from_list(Stopped));
-valid_view(_, _) ->
+        ordsets:is_disjoint(ordsets:from_list(Running), ordsets:from_list(Stopped)) andalso
+        lists:sort(Running ++ Stopped) =:= Nodes;
+valid_view(_, _, _) ->
     false.
 
 is_node_list([Node | Rest]) when is_atom(Node) -> is_node_list(Rest);
@@ -801,6 +1043,36 @@ schedule_planner(Delay, Autoheal) ->
     _ = ensure_cancel_timer(Autoheal#autoheal.timer),
     TRef = ekka_node_monitor:run_after(Delay, {autoheal, {create_splitview, node()}}),
     Autoheal#autoheal{timer = TRef}.
+
+%% A new report joins the pending set but must not postpone an already armed planner.
+ensure_planner(Delay, Autoheal = #autoheal{timer = undefined}) ->
+    schedule_planner(Delay, Autoheal);
+ensure_planner(_Delay, Autoheal) ->
+    Autoheal.
+
+is_leader() ->
+    planner_leader() =:= node().
+
+%% Planning follows the leader only once every schema member is known. Acting on
+%% a partially converged membership can make this node believe it is the leader.
+planner_leader() ->
+    case ekka_membership:is_converged() of
+        true -> ekka_membership:leader();
+        false -> undefined
+    end.
+
+accepted_event(Node, EventRef) ->
+    lists:member({Node, EventRef}, accepted_events()).
+
+accepted_events() ->
+    case erlang:get(?ACCEPTED_REPORTS_KEY) of
+        undefined -> [];
+        Events -> Events
+    end.
+
+mark_event(Node, EventRef) ->
+    erlang:put(?ACCEPTED_REPORTS_KEY,
+               lists:keystore(Node, 1, accepted_events(), {Node, EventRef})).
 
 cancel_planner(Autoheal) ->
     _ = ensure_cancel_timer(Autoheal#autoheal.timer),
