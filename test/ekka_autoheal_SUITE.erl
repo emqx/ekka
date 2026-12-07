@@ -591,14 +591,14 @@ await_peer_view(Timeout) ->
     after Timeout -> ct:fail(no_peer_view_query)
     end.
 
-t_idle_report_only_plans(_Config) ->
+t_idle_report_heals_after_complete_view(_Config) ->
     Test = self(),
     with_heal_cluster([ah_idle1, ah_idle2, ah_idle3], watched_complete_view(Test),
                       fun([Leader, Reporter, _] = Nodes) ->
                           lists:foreach(fun(Node) -> mock_heal(Node, Test, fun(_) -> ok end) end, Nodes),
                           report_partitions(Leader, [Reporter]),
                           expect_view_reads(Nodes),
-                          expect_heals([])
+                          expect_heals([Reporter])
                       end).
 
 t_reported_heal_handoff_timeout(_Config) ->
@@ -859,7 +859,7 @@ t_report_survives_leader_restart_before_planner(_Config) ->
         ok = rpc:call(L, ekka, start, []),
         ok = wait_until(fun() -> leader_agrees(Nodes, P) end, 200),
         receive {cluster_view, P} -> ok after 20000 -> ct:fail(no_replan) end,
-        expect_heals([])
+        expect_heals([R])
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         snabbkaffe:stop()
@@ -872,10 +872,14 @@ t_new_partition_event_for_same_peer(_Config) ->
         ok = wait_until(fun() -> leader_agrees(Nodes, Leader) end, 100),
         Test = self(),
         ok = watch_reports(Leader, Test),
+        %% Keep the peer in the reporter's partition list across both events.
+        ok = mock_heal(Reporter, Test, fun(_) -> ok end),
         ok = inject_partition(Reporter, Peer),
         receive {cluster_view, Leader} -> ok after 10000 -> ct:fail(no_first_plan) end,
+        expect_heals([Reporter]),
         ok = inject_partition(Reporter, Peer),
-        receive {cluster_view, Leader} -> ok after 10000 -> ct:fail(no_second_plan) end
+        receive {cluster_view, Leader} -> ok after 10000 -> ct:fail(no_second_plan) end,
+        expect_heals([Reporter])
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         snabbkaffe:stop()
@@ -900,7 +904,7 @@ t_report_falls_back_to_legacy_protocol(_Config) ->
         receive {cluster_view, L} -> ok after 15000 -> ct:fail(no_plan) end,
         receive {autoheal_msg, L, {report_partition, R}} -> ct:fail(repeated_legacy_cast)
         after 6500 -> ok end,
-        expect_heals([])
+        expect_heals([R])
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         snabbkaffe:stop()

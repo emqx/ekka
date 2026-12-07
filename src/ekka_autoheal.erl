@@ -89,7 +89,8 @@ handle_msg({report_partition, Node, EventRef}, Autoheal) ->
             handle_msg({report_partition, Node}, Autoheal)
     end;
 
-handle_msg({report_partition, _Node}, Autoheal = #autoheal{proc = undefined, delay = Delay}) ->
+handle_msg({report_partition, Node}, Autoheal = #autoheal{proc = undefined, delay = Delay}) ->
+    retain_report(Node),
     ensure_planner(Delay, Autoheal);
 handle_msg({report_partition, Node}, Autoheal = #autoheal{delay = Delay}) ->
     case get(?WORKER_KEY) of
