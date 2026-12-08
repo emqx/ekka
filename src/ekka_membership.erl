@@ -21,6 +21,7 @@
 -include("ekka.hrl").
 
 -export([start_link/0, stop/0]).
+-export([upgrade_membership_table/0]).
 
 %% Ring API
 -export([ring/0, ring/1]).
@@ -78,6 +79,8 @@
 -type(event_type() :: partition | membership).
 
 -define(SERVER, ?MODULE).
+-define(TABLE_KEY, {?MODULE, table}).
+-define(TABLE_OPTS, [ordered_set, protected, {keypos, #member.node}, {read_concurrency, true}]).
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(Membership): " ++ Format, Args)).
 
@@ -88,6 +91,10 @@ start_link() ->
 -spec(stop() -> ok).
 stop() ->
     gen_server:stop(?SERVER).
+
+-spec upgrade_membership_table() -> ok.
+upgrade_membership_table() ->
+    call(upgrade_membership_table).
 
 %%--------------------------------------------------------------------
 %% API
@@ -107,15 +114,15 @@ local_member() ->
 
 -spec(lookup_member(node()) -> member() | false).
 lookup_member(Node) ->
-    case ets:lookup(membership, Node) of [M] -> M; [] -> false end.
+    case lookup(Node) of [M] -> M; [] -> false end.
 
 -spec(is_member(node()) -> boolean()).
 is_member(Node) ->
-    ets:member(membership, Node).
+    ets:member(table(), Node).
 
 -spec(members() -> [member()]).
 members() ->
-    ets:tab2list(membership).
+    ets:tab2list(table()).
 
 -spec(members(up | down) -> [member()]).
 members(Status) ->
@@ -273,7 +280,7 @@ call(Req) ->
 %%--------------------------------------------------------------------
 
 init([]) ->
-    _ = ets:new(membership, [ordered_set, protected, named_table, {keypos, 2}]),
+    _ = ets:new(membership, [named_table | ?TABLE_OPTS]),
     IsMnesiaRunning = case lists:member(node(), ekka_mnesia:running_nodes()) of
                           true  -> running;
                           false -> stopped
@@ -283,6 +290,7 @@ init([]) ->
                                     ltime = erlang:timestamp()
                                    }),
     true = ets:insert(membership, LocalMember),
+    persistent_term:put(?TABLE_KEY, ets:whereis(membership)),
     lists:foreach(fun(Node) ->
                       spawn(?MODULE, ping, [Node, LocalMember])
                   end, ekka_mnesia:cluster_nodes(all) -- [node()]),
@@ -291,6 +299,17 @@ init([]) ->
 with_hash(Member = #member{node = Node, guid = Guid}) ->
     Member#member{hash = erlang:phash2({Node, Guid}, trunc(math:pow(2, 32) - 1))}.
 
+handle_call(upgrade_membership_table, _From, State) ->
+    Tab = table(),
+    case ets:info(Tab, read_concurrency) of
+        false ->
+            NewTab = ets:new(membership, ?TABLE_OPTS),
+            true = ets:insert(NewTab, ets:tab2list(Tab)),
+            %% Keep the named table alive for readers that selected it before the switch.
+            persistent_term:put(?TABLE_KEY, NewTab);
+        true -> ok
+    end,
+    {reply, ok, State};
 handle_call({monitor, {Type, PidOrFun, true}}, _From, State) ->
     reply(ok, add_monitor({Type, PidOrFun}, State));
 
@@ -329,7 +348,7 @@ handle_cast({node_down, Node}, State) ->
     ?LOG(info, "Node ~s down", [Node]),
     case lookup(Node) of
         [#member{status = leaving}] ->
-            ets:delete(membership, Node);
+            ets:delete(table(), Node);
         [Member] ->
             insert(Member#member{status = down});
         [] -> ignore
@@ -366,7 +385,7 @@ handle_cast({leaving, Node}, State) ->
     ?LOG(info, "Node ~s leaving", [Node]),
     case lookup(Node) of
         [#member{status = down}] ->
-            ets:delete(membership, Node);
+            ets:delete(table(), Node);
         [Member] ->
             insert(Member#member{status = leaving});
         [] -> ignore
@@ -385,7 +404,7 @@ handle_cast({mnesia_down, Node}, State) ->
     ?LOG(info, "Mnesia ~s down", [Node]),
     case lookup(Node) of
         [#member{status = leaving}] ->
-            ets:delete(membership, Node);
+            ets:delete(table(), Node);
         [Member] ->
             insert(Member#member{mnesia = stopped});
         [] -> ignore
@@ -424,8 +443,12 @@ code_change(_OldVsn, State, _Extra) ->
 %% Internal functions
 %%--------------------------------------------------------------------
 
+table() ->
+    %% An owner started before the upgrade has only the named table.
+    persistent_term:get(?TABLE_KEY, membership).
+
 lookup(Node) ->
-    ets:lookup(membership, Node).
+    ets:lookup(table(), Node).
 
 member_or_placeholder(Node, Status) ->
     case lookup(Node) of
@@ -438,7 +461,7 @@ update_member(Node, Status, Mnesia) ->
     insert(Member#member{status = Status, mnesia = Mnesia}).
 
 insert(Member) ->
-    ets:insert(membership, Member#member{ltime = erlang:timestamp()}).
+    ets:insert(table(), Member#member{ltime = erlang:timestamp()}).
 
 reply(Reply, State) ->
     {reply, Reply, State}.

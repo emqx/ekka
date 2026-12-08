@@ -36,6 +36,54 @@ end_per_testcase(_TestCase, Config) ->
     ok = meck:unload(ekka_mnesia),
     Config.
 
+t_membership_table_read_concurrency(_) ->
+    Tid = ets:whereis(membership),
+    ?assertEqual(Tid, persistent_term:get({ekka_membership, table})),
+    ?assertEqual(true, ets:info(Tid, read_concurrency)),
+    ok = ekka_membership:upgrade_membership_table(),
+    ?assertEqual(Tid, persistent_term:get({ekka_membership, table})).
+
+t_upgrade_membership_table(_) ->
+    Peer = 'n1@127.0.0.1',
+    Original = ekka_membership:members(),
+    Owner = whereis(ekka_membership),
+    State = sys:replace_state(Owner, fun(S) ->
+        true = ets:delete(membership),
+        membership = ets:new(membership, [named_table, ordered_set, protected, {keypos, #member.node}]),
+        true = ets:insert(membership, Original),
+        true = persistent_term:erase({ekka_membership, table}),
+        S
+    end),
+    Old = ets:whereis(membership),
+    ?assertEqual(Original, ekka_membership:members()),
+    ok = ekka_membership:upgrade_membership_table(),
+    New = persistent_term:get({ekka_membership, table}),
+    ?assertNotEqual(Old, New),
+    ?assertEqual(true, ets:info(New, read_concurrency)),
+    ?assertEqual(Owner, ets:info(New, owner)),
+    ?assertEqual(State, sys:get_state(Owner)),
+    ?assertEqual(Original, ekka_membership:members()),
+    ok = ekka_membership:node_down(Peer),
+    ok = ekka_membership:upgrade_membership_table(),
+    ?assertEqual(New, persistent_term:get({ekka_membership, table})),
+    ?assertMatch(#member{status = down}, ekka_membership:lookup_member(Peer)),
+    ?assertMatch([#member{status = up}], ets:lookup(Old, Peer)),
+    gen_server:cast(Owner, {leaving, Peer}),
+    _ = sys:get_state(Owner),
+    ?assertNot(ekka_membership:is_member(Peer)),
+    ?assertEqual(Original, ets:tab2list(Old)),
+
+    unlink(Owner),
+    Ref = monitor(process, Owner),
+    exit(Owner, kill),
+    receive {'DOWN', Ref, process, Owner, killed} -> ok end,
+    {ok, _} = ekka_membership:start_link(),
+    ?assertEqual(undefined, ets:info(Old)),
+    ?assertEqual(undefined, ets:info(New)),
+    ?assertEqual(ets:whereis(membership), persistent_term:get({ekka_membership, table})),
+    ?assertMatch(#member{status = up}, ekka_membership:local_member()),
+    ?assertNot(ekka_membership:is_member(Peer)).
+
 t_lookup_member(_) ->
     false = ekka_membership:lookup_member('node@127.0.0.1'),
     #member{node = 'n1@127.0.0.1', status = up}
