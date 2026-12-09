@@ -23,7 +23,7 @@
 %% API
 -export([start_link/0, stop/0]).
 
--export([partitions/0]).
+-export([partitions/0, extend_autoclean/2]).
 
 %% Internal Exports
 -export([cast/2, run_after/2]).
@@ -76,6 +76,10 @@ stop() -> gen_server:stop(?SERVER).
 partitions() ->
     gen_server:call(?SERVER, partitions).
 
+-spec extend_autoclean(pos_integer(), pos_integer()) -> ok.
+extend_autoclean(From, To) when is_integer(From), From > 0, is_integer(To), To > From ->
+    gen_server:call(?SERVER, {extend_autoclean, From, To}).
+
 %% @private
 cast(Node, Msg) ->
     gen_server:cast({?SERVER, Node}, Msg).
@@ -116,6 +120,9 @@ init([]) ->
                    autoclean  = ekka_autoclean:init()
                   },
     {ok, ensure_heartbeat(State)}.
+
+handle_call({extend_autoclean, From, To}, _From, State = #state{autoclean = Autoclean}) ->
+    {reply, ok, State#state{autoclean = ekka_autoclean:extend(From, To, Autoclean)}};
 
 handle_call(partitions, _From, State = #state{partitions = Partitions}) ->
     {reply, Partitions, State};

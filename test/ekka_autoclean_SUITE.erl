@@ -49,6 +49,30 @@ end_per_suite(Config) ->
 restore_autoclean({ok, Previous}) -> application:set_env(ekka, cluster_autoclean, Previous);
 restore_autoclean(undefined) -> application:unset_env(ekka, cluster_autoclean).
 
+t_extend_autoclean(_) ->
+    From = timer:minutes(5),
+    To = timer:hours(24),
+    Timer = make_ref(),
+    Old = {autoclean, From, Timer},
+    New = {autoclean, To, Timer},
+    Previous = ekka:env(cluster_autoclean),
+    try
+        ok = application:unset_env(ekka, cluster_autoclean),
+        ?assertEqual(Old, ekka_autoclean:extend(From, To, Old)),
+        ?assertEqual(undefined, ekka:env(cluster_autoclean)),
+        ok = application:set_env(ekka, cluster_autoclean, From + 1),
+        ?assertEqual(Old, ekka_autoclean:extend(From, To, Old)),
+        ?assertEqual({ok, From + 1}, ekka:env(cluster_autoclean)),
+        ok = application:set_env(ekka, cluster_autoclean, From),
+        ?assertEqual(undefined, ekka_autoclean:extend(From, To, undefined)),
+        ?assertEqual({ok, From}, ekka:env(cluster_autoclean)),
+        ?assertEqual(New, ekka_autoclean:extend(From, To, Old)),
+        ?assertEqual({ok, To}, ekka:env(cluster_autoclean)),
+        ?assertEqual(New, ekka_autoclean:extend(From, To, New))
+    after
+        restore_autoclean(Previous)
+    end.
+
 t_autoclean(_) ->
     with_peer(autoclean_expiry, fun(Peer) ->
         {ok, Expiry} = ekka:env(cluster_autoclean),
