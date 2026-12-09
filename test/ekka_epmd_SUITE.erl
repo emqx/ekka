@@ -26,9 +26,33 @@ all() -> ekka_ct:all(?MODULE).
 t_start_link(_) ->
     ignore = ekka_epmd:start_link().
 
+-if(?OTP_RELEASE >= 23).
+t_register_node(_) ->
+    ?assertEqual({ok, -1}, ekka_epmd:register_node('n@127.0.0.1', 4370)),
+    ?assertEqual({ok, -1}, ekka_epmd:register_node('n@127.0.0.1', 4370, inet_tcp)).
+
+t_same_name_restart(_) ->
+    First = vm_creation(),
+    %% A random creation can repeat. Retry once if the first two draws match.
+    ?assert(First =/= vm_creation() orelse First =/= vm_creation()).
+
+vm_creation() ->
+    Erl = filename:join([code:root_dir(), "bin", "erl"]),
+    Args = ["+S", "1", "-noshell", "-name", "ekka_creation@127.0.0.1",
+            "-pa", code:lib_dir(ekka, ebin), "-start_epmd", "false",
+            "-epmd_module", "ekka_epmd", "-proto_dist", "ekka",
+            "-kernel", "inet_dist_base_port", "0", "inet_dist_use_interface", "{127,0,0,1}",
+            "-eval", "io:format(\"creation=~B~n\", [erlang:system_info(creation)]), halt()."],
+    VM = open_port({spawn_executable, Erl}, [{args, Args}, exit_status, {line, 128}]),
+    receive {VM, {exit_status, Status}} -> ?assertEqual(0, Status) end,
+    receive {VM, {data, {eol, "creation=" ++ Digits}}} -> list_to_integer(Digits)
+    after 0 -> ct:fail(missing_creation)
+    end.
+-else.
 t_register_node(_) ->
     {ok, X} = ekka_epmd:register_node('n@127.0.0.1', 4370),
     ?assert(is_integer(X) and (1 =< X) and (X =< 3)).
+-endif.
 
 t_port_please(_) ->
     ?assertEqual({port, 4370, 5}, ekka_epmd:port_please('n@127.0.0.1', {127,0,0,1})),
