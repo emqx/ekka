@@ -21,14 +21,16 @@ init_per_suite(Config) ->
 end_per_suite(_) -> ok.
 
 %% Use the released sources, including their Mnesia boot/copy hooks and RPC exports.
-prepare_base(Dir) ->
+prepare_base(Dir) -> prepare_base(Dir, ?BASE).
+
+prepare_base(Dir, Base) ->
     Ebin = filename:join(Dir, "ebin"),
     ok = filelib:ensure_dir(filename:join(Ebin, "ekka.app")),
     Archive = filename:join(Dir, "base.tar"),
     Suite = proplists:get_value(source, ?MODULE:module_info(compile)),
     Repo = filename:dirname(filename:dirname(Suite)),
     Git = open_port({spawn_executable, os:find_executable("git")}, [exit_status,
-        {cd, Repo}, {args, ["archive", "-o", Archive, ?BASE, "src", "include"]}]),
+        {cd, Repo}, {args, ["archive", "-o", Archive, Base, "src", "include"]}]),
     receive {Git, {exit_status, Status}} -> ?assertEqual(0, Status) end,
     ok = erl_tar:extract(Archive, [{cwd, Dir}]),
     Modules = [begin
@@ -37,7 +39,7 @@ prepare_base(Dir) ->
         Mod
     end || File <- filelib:wildcard(filename:join([Dir, "src", "*.erl"]))],
     {ok, [{application, ekka, Props}]} = file:consult(filename:join([Dir, "src", "ekka.app.src"])),
-    App = {application, ekka, [{modules, Modules}, {vsn, ?BASE} |
+    App = {application, ekka, [{modules, Modules}, {vsn, Base} |
                                proplists:delete(modules, proplists:delete(vsn, Props))]},
     write_term(filename:join(Ebin, "ekka.app"), App).
 
@@ -74,8 +76,11 @@ init_per_testcase(_, Config) ->
     end.
 
 upgrade(N, Config) ->
+    {ok, OldVsn} = rpc:call(N, application, get_key, [ekka, vsn]),
     Monitor = rpc:call(N, erlang, whereis, [ekka_node_monitor]),
     {ok, _} = rpc:call(N, release_handler, upgrade_app, [ekka, proplists:get_value(new, Config)]),
+    OldDir = proplists:get_value(old, Config),
+    ?assertMatch({ok, _}, rpc:call(N, release_handler, downgrade_script, [ekka, OldVsn, OldDir])),
     ?assert(is_pid(Monitor)),
     ?assertEqual(Monitor, rpc:call(N, erlang, whereis, [ekka_node_monitor])),
     ?assertEqual(true, rpc:call(N, erlang, function_exported, [ekka_autoheal, accept_retained_reports, 1])).

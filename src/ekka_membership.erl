@@ -334,6 +334,19 @@ handle_call(Req, _From, State) ->
     ?LOG(error, "Unexpected call: ~p", [Req]),
     {reply, ignore, State}.
 
+handle_cast({reconcile_removed_member, Node}, State) ->
+    Deleted = ekka_member_removal:with_lock(Node, fun() ->
+        case {ekka_removal_worker:outcome(Node), lookup_member(Node)} of
+            {{removed, false}, #member{status = down}} -> ets:delete(table(), Node);
+            _ -> false
+        end
+    end),
+    case Deleted of
+        true -> notify({node, leaving, Node}, State);
+        _ -> ok
+    end,
+    {noreply, State};
+
 handle_cast({node_up, Node}, State) ->
     ?LOG(info, "Node ~s up", [Node]),
     case ekka_mnesia:is_node_in_cluster(Node) of
