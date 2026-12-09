@@ -18,7 +18,7 @@
 
 -include("ekka.hrl").
 
--export([init/0, check/1]).
+-export([init/0, check/1, extend/3]).
 
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(Autoclean): " ++ Format, Args)).
@@ -34,6 +34,17 @@ init() ->
         {ok, Expiry} -> timer_backoff(#autoclean{expiry = Expiry});
         undefined    -> undefined
     end.
+
+extend(From, To, State = #autoclean{expiry = From}) ->
+    case ekka:env(cluster_autoclean) of
+        {ok, From} ->
+            ok = application:set_env(ekka, cluster_autoclean, To),
+            %% The pending check uses the new expiry and schedules the next timer.
+            State#autoclean{expiry = To};
+        _ -> State
+    end;
+extend(_From, _To, State) ->
+    State.
 
 timer_backoff(State = #autoclean{expiry = Expiry}) ->
     TRef = ekka_node_monitor:run_after(Expiry div 4, autoclean),
