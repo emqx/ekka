@@ -30,6 +30,7 @@
         , guarded_refusal/3
         , transient_refusal/1
         , join_cluster/2
+        , join_admission/1
         , join_and_reboot/3
         , ensure_started/0
         , ensure_stopped/0
@@ -229,13 +230,28 @@ join_and_reboot(Node, Prepare, Reboot) when Node =/= node() ->
         Error -> Error
     end.
 
+join_admission(Node) ->
+    case rpc:call(Node, ekka_removal_worker, admission, [node()], 5000) of
+        {badrpc, {'EXIT', {undef, [{ekka_removal_worker, admission, [_], _} | _]}}} -> ok;
+        {badrpc, {'EXIT', _} = Reason} -> {error, Reason};
+        Reply -> Reply
+    end.
+
 guarded_join(Node, Prepare, Joined) ->
     guarded(node(), [Node], fun() ->
-        case Prepare() of
-            ok -> ok = do_join(Node), Joined();
+        case join_admission(Node) of
+            ok -> prepare_and_join(Node, Prepare, Joined);
+            {badrpc, nodedown} -> {error, {node_down, Node}};
+            {badrpc, Reason} -> {error, Reason};
             Error -> Error
         end
     end).
+
+prepare_and_join(Node, Prepare, Joined) ->
+    case Prepare() of
+        ok -> ok = do_join(Node), Joined();
+        Error -> Error
+    end.
 
 %% The guard either runs the action and returns its result, or refuses it with
 %% {error, Reason} without changing anything.

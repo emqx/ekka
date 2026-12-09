@@ -24,7 +24,7 @@
 -export([start_child/2, stop_child/1]).
 
 %% Supervisor callbacks
--export([init/1]).
+-export([init/1, ensure_removal_workers/0, start_removal_workers/0]).
 
 %%--------------------------------------------------------------------
 %% API functions
@@ -38,7 +38,11 @@ start_child(M, Args) ->
     supervisor:start_child(?MODULE, child_spec(M, Args)).
 
 child_spec(M, Args) ->
-    {M, {M, start_link, Args}, permanent, 5000, worker, [M]}.
+    Shutdown = case M of
+        ekka_member_removal -> infinity;
+        _ -> 5000
+    end,
+    {M, {M, start_link, Args}, permanent, Shutdown, worker, [M]}.
 
 stop_child(M) ->
     case supervisor:terminate_child(?MODULE, M) of
@@ -51,6 +55,24 @@ stop_child(M) ->
 %% Supervisor callbacks
 %%--------------------------------------------------------------------
 
+ensure_removal_workers() ->
+    case supervisor:start_child(?MODULE, removal_workers()) of
+        {ok, _} -> ok;
+        {error, {already_started, _}} -> ok;
+        Error -> Error
+    end.
+
+removal_workers() ->
+    #{id => ekka_removal_workers, start => {?MODULE, start_removal_workers, []},
+      type => supervisor, shutdown => infinity}.
+
+start_removal_workers() ->
+    supervisor:start_link({local, ekka_removal_workers}, ?MODULE, [removal_workers]).
+
+init([removal_workers]) ->
+    Worker = {ekka_removal_worker, {ekka_removal_worker, start_link, []},
+              transient, 5000, worker, [ekka_removal_worker]},
+    {ok, {{simple_one_for_one, 10, 100}, [Worker]}};
 init([]) ->
     Childs = case ekka:env(cluster_discovery) of
                  {ok, {mcast, Options}} ->
@@ -64,5 +86,5 @@ init([]) ->
                      [Mcast];
                  _Other -> []
              end,
-    {ok, {{one_for_one, 10, 100}, Childs}}.
+    {ok, {{one_for_one, 10, 100}, [removal_workers(), child_spec(ekka_member_removal, []) | Childs]}}.
 

@@ -79,7 +79,11 @@ prepare_join(Node) ->
 with_join_target(Node, Action) ->
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
-            {error, {already_in_cluster, Node}};
+            case duplicate_join(Node) of
+                {error, {previous_removal_unconfirmed, _}} ->
+                    ekka_mnesia:guarded(node(), [], fun() -> duplicate_join(Node) end);
+                Result -> Result
+            end;
         false ->
             case ekka_node:is_running(Node, ekka, ?JOIN_TARGET_TIMEOUT) of
                 true -> Action();
@@ -87,9 +91,37 @@ with_join_target(Node, Action) ->
             end
     end.
 
+duplicate_join(Node) ->
+    case ekka_mnesia:join_admission(Node) of
+        ok -> {error, {already_in_cluster, Node}};
+        {badrpc, _} -> {error, {already_in_cluster, Node}};
+        Error -> Error
+    end.
+
 %% @doc Leave from the cluster.
 -spec(leave() -> ok | {error, any()}).
 leave() ->
+    case ekka_member_removal:protocol() of
+        legacy -> legacy_leave();
+        enabled ->
+            case ekka_mnesia:running_nodes() -- [node()] of
+                [_ | _] = Peers -> leave_via(Peers);
+                [] -> {error, node_not_in_cluster}
+            end;
+        unavailable -> {error, cluster_view_unavailable}
+    end.
+
+leave_via([]) -> {error, removal_coordinator_unavailable};
+leave_via([Peer | Rest]) ->
+    case rpc:call(Peer, ekka_removal_worker, remove, [node(), fun always/0]) of
+        {error, removal_worker_not_started} -> leave_via(Rest);
+        {badrpc, Reason} -> {error, {badrpc, Reason}};
+        Result -> Result
+    end.
+
+always() -> true.
+
+legacy_leave() ->
     Result = ekka_mnesia:guarded(node(), [], fun() ->
         case ekka_mnesia:running_nodes() -- [node()] of
             [] -> {error, node_not_in_cluster};
@@ -110,6 +142,13 @@ force_leave(Node) ->
 force_leave(Node, _Check) when Node =:= node() ->
     ignore;
 force_leave(Node, Check) ->
+    case ekka_member_removal:protocol() of
+        enabled -> ekka_removal_worker:remove(Node, Check);
+        legacy -> legacy_force_leave(Node, Check);
+        unavailable -> {error, cluster_view_unavailable}
+    end.
+
+legacy_force_leave(Node, Check) ->
     Result = ekka_mnesia:guarded(Node, [], fun() ->
         case Check() of
             true -> do_force_leave(Node);

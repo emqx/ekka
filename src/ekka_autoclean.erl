@@ -43,12 +43,9 @@ check(State = #autoclean{expiry = Expiry}) ->
     [maybe_clean(Member, Expiry) || Member <- ekka_membership:members(down)],
     timer_backoff(State).
 
-maybe_clean(Member = #member{node = Node, ltime = LTime}, Expiry) ->
+maybe_clean(Member = #member{ltime = LTime}, Expiry) ->
     case expired(LTime, Expiry) of
         true ->
-            ?LOG(warning, "Node ~s has been down for ~p seconds, attempting to remove it "
-                          "from the cluster.",
-                 [Node, Expiry div 1000]),
             force_leave(Member, Expiry);
         false -> ok
     end.
@@ -61,6 +58,7 @@ force_leave(Member = #member{node = Node}, Expiry) ->
         ignore ->
             ?LOG(info, "Membership record of node ~s changed before its removal; keeping it.",
                  [Node]);
+        {error, {previous_removal_unconfirmed, _}} -> ok;
         {error, Reason} ->
             ?LOG(warning, "Could not remove node ~s from the cluster: ~p. The member is "
                           "kept; the next check retries.", [Node, Reason]);
