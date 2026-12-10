@@ -32,13 +32,14 @@
 start_link() ->
     ignore.
 
+-if(?OTP_RELEASE >= 23).
 register_node(_Name, _Port) ->
-    %% This is where we would connect to epmd and tell it which port
-    %% we're listening on, but since we're epmd-less, we don't do that.
-
-    %% Need to return a "creation" number between 1 and 3.
-    Creation = rand:uniform(3),
-    {ok, Creation}.
+    %% Let net_kernel select the node creation for this VM.
+    {ok, -1}.
+-else.
+register_node(_Name, _Port) ->
+    {ok, rand:uniform(3)}.
+-endif.
 
 %% As of Erlang/OTP 19.1, register_node/3 is used instead of
 %% register_node/2, passing along the address family, 'inet_tcp' or
