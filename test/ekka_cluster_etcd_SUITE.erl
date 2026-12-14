@@ -50,22 +50,23 @@ init_per_testcase(t_restart_process, Config) ->
         false ->
             {skip, no_etcd}
     end;
-init_per_testcase(TestCase, Config) when TestCase =:= t_etcd_outage_recovery;
-                                         TestCase =:= t_start_with_etcd_down ->
-    case os:find_executable("docker") of
-        false ->
-            {skip, no_docker};
-        _ ->
-            Config
-    end;
+init_per_testcase(t_etcd_outage_recovery, Config) ->
+    require_docker(Config);
+init_per_testcase(t_start_with_etcd_down, Config) ->
+    require_docker(Config);
+init_per_testcase(t_discover_by_prefix, Config) ->
+    require_docker(Config);
 init_per_testcase(_TestCase, Config) ->
     ok = meck:new(ekka_httpc, [non_strict, no_history]),
     Config.
 
 end_per_testcase(t_restart_process, _Config) ->
     application:stop(eetcd);
-end_per_testcase(TestCase, _Config) when TestCase =:= t_etcd_outage_recovery;
-                                         TestCase =:= t_start_with_etcd_down ->
+end_per_testcase(t_etcd_outage_recovery, _Config) ->
+    etcd_container_rm();
+end_per_testcase(t_start_with_etcd_down, _Config) ->
+    etcd_container_rm();
+end_per_testcase(t_discover_by_prefix, _Config) ->
     etcd_container_rm();
 end_per_testcase(TestCase, _Config) ->
     ok = meck:unload(ekka_httpc),
@@ -77,6 +78,28 @@ t_discover(_Config) ->
                                               {ok, jsone:decode(Json)}
                                       end),
     {ok, ['n1@127.0.0.1']} = ekka_cluster_strategy:discover(ekka_cluster_etcd, ?OPTIONS).
+
+t_discover_by_prefix(_Config) ->
+    snabbkaffe:fix_ct_logging(),
+    ok = etcd_container_start(),
+    OptionsA = ?V3_OPTIONS,
+    OptionsB = lists:keyreplace(prefix, 1, OptionsA, {prefix, "emqxcl2"}),
+    NodeA = ekka_ct:start_slave(ekka, netcd43, [{ekka, cluster_discovery, {etcd, OptionsA}}]),
+    try
+        NodeB = ekka_ct:start_slave(ekka, netcd44, [{ekka, cluster_discovery, {etcd, OptionsB}}]),
+        try
+            ?retry(500, 20, ok = rpc:call(NodeA, ekka_cluster_etcd, register, [OptionsA])),
+            ?retry(500, 20, ok = rpc:call(NodeB, ekka_cluster_etcd, register, [OptionsB])),
+            ?assertEqual({ok, [NodeA]}, rpc:call(NodeA, ekka_cluster_etcd, discover, [OptionsA])),
+            ?assertEqual({ok, [NodeB]}, rpc:call(NodeB, ekka_cluster_etcd, discover, [OptionsB])),
+            ok = rpc:call(NodeA, ekka_cluster_etcd, unregister, [OptionsA]),
+            ?assertEqual({ok, []}, rpc:call(NodeA, ekka_cluster_etcd, discover, [OptionsA]))
+        after
+            ok = ekka_ct:stop_slave(NodeB)
+        end
+    after
+        ok = ekka_ct:stop_slave(NodeA)
+    end.
 
 t_lock(_Config) ->
     ok = meck:expect(ekka_httpc, put, fun(_Server, _Path, _Params, _Opts) ->
@@ -222,6 +245,12 @@ t_restart_process(_) ->
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
+
+require_docker(Config) ->
+    case os:find_executable("docker") of
+        false -> {skip, no_docker};
+        _ -> Config
+    end.
 
 rpc_whereis(Node, Name) ->
     rpc:call(Node, erlang, whereis, [Name]).

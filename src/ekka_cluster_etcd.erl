@@ -331,7 +331,7 @@ v3_unregister(#state{prefix = Prefix}) ->
 v3_nodes_context(Prefix) ->
     Ctx = eetcd_kv:new(?MODULE),
     Ctx1 = eetcd_kv:with_key(Ctx, v3_nodes_key(Prefix)),
-    Ctx2 = eetcd_kv:with_range_end(Ctx1, "\0"),
+    Ctx2 = eetcd_kv:with_prefix(Ctx1),
     eetcd_kv:with_sort(Ctx2, 'KEY', 'ASCEND').
 
 v3_node_context(Prefix, ID) ->
