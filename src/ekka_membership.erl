@@ -19,6 +19,7 @@
 -behaviour(gen_server).
 
 -include("ekka.hrl").
+-include("ekka_quorum.hrl").
 
 -export([start_link/0, stop/0]).
 -export([upgrade_membership_table/0]).
@@ -105,18 +106,31 @@ ring() ->
     lists:keysort(#member.hash, members()).
 
 -spec(ring(up | down) -> [member()]).
-ring(Status) ->
-    Members = members(Status),
-    case Status =:= up andalso not lists:all(fun is_known/1, Members) of
-        true ->
+ring(up) ->
+    Up = up_ring(),
+    case lists:all(fun is_known/1, Up) of
+        true -> Up;
+        false ->
             %% A first mnesia_up may still be checking a join. Wait for that
             %% decision, but never drop an unconfirmed member on timeout.
             try gen_server:call(?SERVER, up_ring, 1000) of
                 Ring when is_list(Ring) -> Ring;
                 _ -> []
             catch exit:_ -> []
-            end;
-        false -> lists:keysort(#member.hash, Members)
+            end
+    end;
+ring(down) ->
+    lists:keysort(#member.hash, members(down)).
+
+up_ring() ->
+    {Up, Others} = lists:partition(fun(M) -> M#member.status =:= up end, members()),
+    %% Inserting nodes preserves the first existing successor of each key
+    %% unless enough joiners precede it to fill the entire new quorum.
+    Pending = length([N || #member{node = N, status = joining, mnesia = running,
+                                   guid = undefined} <- Others]),
+    case Pending > 0 andalso Pending >= ?QUORUM_SIZE(length(Up) + Pending) of
+        true -> [];
+        false -> lists:keysort(#member.hash, Up)
     end.
 
 -spec(local_member() -> member() | false).
@@ -311,7 +325,7 @@ with_hash(Member = #member{node = Node, guid = Guid}) ->
     Member#member{hash = erlang:phash2({Node, Guid}, trunc(math:pow(2, 32) - 1))}.
 
 handle_call(up_ring, _From, State) ->
-    reply(lists:keysort(#member.hash, members(up)), State);
+    reply(up_ring(), State);
 
 handle_call(upgrade_membership_table, _From, State) ->
     Tab = table(),

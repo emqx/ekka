@@ -141,6 +141,21 @@ t_node_up_preserves_lock_ring(_) ->
     ?assert(lists:keymember('n9@127.0.0.1', #member.node, ekka_membership:ring(up))),
     ?assertEqual(undefined, ekka_membership:coordinator(['n9@127.0.0.1'])).
 
+t_joiners_reach_quorum_cap(_) ->
+    Up = ekka_membership:ring(up),
+    ?assertEqual(4, length(Up)),
+    Join = fun(Node) ->
+        ekka_membership:pong(node(), #member{node = Node, status = joining})
+    end,
+    Join('n4@127.0.0.1'),
+    Join('n5@127.0.0.1'),
+    ?assertEqual(Up, gen_server:call(ekka_membership, up_ring)),
+    ?assertEqual(Up, ekka_membership:ring(up)),
+    Join('n6@127.0.0.1'),
+    ?assertEqual([], gen_server:call(ekka_membership, up_ring)),
+    ?assertEqual([], ekka_membership:ring(up)),
+    ?assertEqual(4, length(ekka_membership:members(up))).
+
 t_is_converged(_) ->
     Incomplete = #member{node = 'n0@127.0.0.1',
                          guid = undefined,

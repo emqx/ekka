@@ -14,6 +14,7 @@ all() -> ekka_ct:all(?MODULE).
 init_per_testcase(Case, Config) ->
     Names = case Case of
         t_concurrent_join -> [qa, qb, qc, qd];
+        t_joiners_can_form_quorum -> [qa, qb, qc];
         _ -> [qa, qb]
     end,
     Nodes = [ekka_ct:start_slave(ekka, N) || N <- Names],
@@ -55,6 +56,24 @@ t_concurrent_join(Config) ->
         ?assertMatch({true, _}, acquire(N, session))
     end || N <- Nodes].
 
+t_joiners_can_form_quorum(Config) ->
+    [A, B, C] = proplists:get_value(nodes, Config),
+    First = start_copy(B, A),
+    wait_joining(A, B),
+    ?assertEqual({true, [A]}, acquire(A, session)),
+    Second = start_copy(C, A),
+    wait_joining(A, C),
+    %% The final two-node quorum could consist entirely of B and C.
+    ?assertEqual({false, [{A, incomplete_membership}]}, acquire(A, session)),
+    ?assertEqual([], erpc:call(A, ets, lookup, [ekka_locker, session])),
+    finish_copy(First),
+    wait_ring([A, B]),
+    {true, Held} = acquire(A, session),
+    ?assertEqual([A, B], lists:sort(Held)),
+    finish_copy(Second),
+    wait_ring([A, B, C]),
+    ?assertMatch({true, [_, _]}, acquire(C, session)).
+
 t_heal_without_identity(Config) ->
     [A, B] = proplists:get_value(nodes, Config),
     ok = erpc:call(B, ekka, join, [A]),
@@ -77,22 +96,58 @@ t_heal_without_identity(Config) ->
 
 t_delayed_reboot(Config) ->
     [A, B] = proplists:get_value(nodes, Config),
+    Parent = self(),
+    Guard = fun
+        (_, [], _) -> {error, busy};
+        (_, [_], Action) ->
+            {Pid, MRef} = spawn_monitor(fun() -> exit({copied, Action()}) end),
+            receive
+                {'DOWN', MRef, process, Pid, Reason} -> {copied, Result} = Reason
+            end,
+            Parent ! {copied, self()},
+            receive unlock -> Result after 10000 -> error(guard_timeout) end
+    end,
+    ok = erpc:call(B, ekka, callback, [membership_guard, Guard]),
     pause_reboot(B, fun ekka:start_for_application/0),
     {Worker, Ref} = start_copy(B, A),
     wait_joining(A, B),
     Worker ! continue,
-    receive {rebooting, Worker} -> ok after 5000 -> error(reboot_timeout) end,
+    Joiner = receive {copied, Pid} -> Pid after 5000 -> error(copy_timeout) end,
+    assert_pending_join(A, B),
+    ?assertEqual({error, {guard_refused, busy}},
+                 erpc:call(B, ekka_mnesia, start_for_application, [])),
+    Joiner ! unlock,
+    receive {rebooting, Joiner} -> ok after 5000 -> error(reboot_timeout) end,
+    assert_pending_join(A, B),
+    Joiner ! proceed,
+    ?assertEqual({value, ok}, rpc:nb_yield(Ref, 10000)),
+    wait_ring([A, B]),
+    ?assertEqual(undefined, erpc:call(B, application, get_env, [ekka, joined_mnesia])),
+    ?assertNot(erpc:call(B, ekka_mnesia, joining_cluster, [A])).
+
+assert_pending_join(A, B) ->
     ?assert(erpc:call(B, ekka_mnesia, joining_cluster, [A])),
     #member{ltime = Stamp} = erpc:call(A, ekka_membership, lookup_member, [B]),
     wait_until(fun() ->
-        #member{ltime = Current} = erpc:call(A, ekka_membership, lookup_member, [B]),
+        #member{status = joining, ltime = Current} = erpc:call(A, ekka_membership, lookup_member, [B]),
         Current =/= Stamp
     end),
-    ?assertEqual({true, [A]}, acquire(A, session)),
-    Worker ! proceed,
-    ?assertEqual({value, ok}, rpc:nb_yield(Ref, 10000)),
-    wait_ring([A, B]),
-    ?assertNot(erpc:call(B, ekka_mnesia, joining_cluster, [A])).
+    ?assertEqual({true, [A]}, acquire(A, session)).
+
+t_guard_failure_after_copy(Config) ->
+    [A, B] = proplists:get_value(nodes, Config),
+    Guard = fun(_, _, Action) ->
+        {joined, _} = Action(),
+        {error, guard_failed}
+    end,
+    ok = erpc:call(B, ekka, callback, [membership_guard, Guard]),
+    {Worker, Ref} = start_copy(B, A),
+    wait_joining(A, B),
+    Worker ! continue,
+    ?assertEqual({value, {error, guard_failed}}, rpc:nb_yield(Ref, 5000)),
+    ?assertEqual(undefined, erpc:call(B, application, get_env, [ekka, joined_mnesia])),
+    ?assertNot(erpc:call(B, ekka_mnesia, joining_cluster, [A])),
+    wait_until(fun() -> acquire(A, session) =:= {false, [{A, incomplete_membership}]} end).
 
 t_reconnect_during_copy(Config) ->
     [A, B] = proplists:get_value(nodes, Config),
