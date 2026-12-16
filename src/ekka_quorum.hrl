@@ -1,0 +1,1 @@
+-define(QUORUM_SIZE(Size), min(3, (Size) div 2 + 1)).

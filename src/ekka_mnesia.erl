@@ -32,6 +32,7 @@
         , join_cluster/2
         , join_admission/1
         , join_and_reboot/3
+        , joining_cluster/1
         , ensure_started/0
         , ensure_stopped/0
         , connect/1
@@ -81,18 +82,24 @@ start() ->
 
 -spec(start_for_application() -> ok | {error, term()}).
 start_for_application() ->
-    case joined_mnesia_is_running() of
+    case joined_mnesia_is_running(reboot) of
         true -> ok;
         false -> start()
     end.
 
-joined_mnesia_is_running() ->
+joined_mnesia_is_running(Use) ->
     case application:get_env(ekka, joined_mnesia) of
-        {ok, {Joiner, Monitor}} when is_pid(Joiner), is_pid(Monitor) ->
-            whereis(mnesia_monitor) =:= Monitor andalso is_process_alive(Joiner) andalso
-                mnesia:system_info(is_running) =:= yes;
+        {ok, {pending, Joiner, Monitor}} when Use =:= probe ->
+            same_mnesia(Joiner, Monitor);
+        {ok, {Joiner, Monitor}} ->
+            same_mnesia(Joiner, Monitor);
         _ -> false
     end.
+
+same_mnesia(Joiner, Monitor) ->
+    is_pid(Joiner) andalso is_pid(Monitor) andalso
+        whereis(mnesia_monitor) =:= Monitor andalso is_process_alive(Joiner) andalso
+        mnesia:system_info(is_running) =:= yes.
 
 start_mnesia() ->
     ensure_ok(ensure_data_dir()),
@@ -211,23 +218,27 @@ join_cluster(Node) when Node =/= node() ->
     join_cluster(Node, fun() -> ok end).
 
 join_cluster(Node, Prepare) when Node =/= node() ->
-    guarded_join(Node, Prepare, fun() -> ok end).
+    guarded_join(Node, Prepare, fun(_) -> ok end).
 
 join_and_reboot(Node, Prepare, Reboot) when Node =/= node() ->
-    case guarded_join(Node, Prepare, fun() -> {joined, whereis(mnesia_monitor)} end) of
+    Joiner = self(),
+    Joined = fun(Monitor) ->
+        %% Observers can confirm the join while the guard releases its locks.
+        %% Only the reboot after the guard returns may reuse this Mnesia instance.
+        ok = application:set_env(ekka, joined_mnesia, {pending, Joiner, Monitor}),
+        {joined, Monitor}
+    end,
+    try guarded_join(Node, Prepare, Joined) of
         {joined, Monitor} ->
-            %% The application starts in a different process. Reuse the admitted Mnesia
-            %% instance for this reboot while it still owns the replicated tables.
-            Marker = {self(), Monitor},
-            ok = application:set_env(ekka, joined_mnesia, Marker),
-            try Reboot()
-            after
-                case application:get_env(ekka, joined_mnesia) of
-                    {ok, Marker} -> application:unset_env(ekka, joined_mnesia);
-                    _ -> ok
-                end
-            end;
+            ok = application:set_env(ekka, joined_mnesia, {Joiner, Monitor}),
+            Reboot();
         Error -> Error
+    after
+        case application:get_env(ekka, joined_mnesia) of
+            {ok, {pending, Joiner, _}} -> application:unset_env(ekka, joined_mnesia);
+            {ok, {Joiner, _}} -> application:unset_env(ekka, joined_mnesia);
+            _ -> ok
+        end
     end.
 
 join_admission(Node) ->
@@ -249,7 +260,7 @@ guarded_join(Node, Prepare, Joined) ->
 
 prepare_and_join(Node, Prepare, Joined) ->
     case Prepare() of
-        ok -> ok = do_join(Node), Joined();
+        ok -> do_join(Node, Joined);
         Error -> Error
     end.
 
@@ -326,17 +337,40 @@ lock_holders(Node) ->
     catch _:_ -> []
     end.
 
-do_join(Node) ->
+do_join(Node, Joined) ->
     %% Stop mnesia and delete schema first
     ensure_ok(ensure_stopped()),
     ensure_ok(delete_schema()),
     %% Start mnesia and cluster to node
     ensure_ok(start_and_wait()),
-    ensure_ok(connect(Node)),
-    ensure_ok(copy_schema(node())),
-    %% Copy tables
-    copy_tables(),
-    ensure_ok(wait_for(tables)).
+    %% The owner and its marker disappear together even if the join is killed.
+    Tab = ets:new(ekka_join_copy, [named_table, protected]),
+    try
+        Monitor = whereis(mnesia_monitor),
+        ets:insert(Tab, {monitor, Monitor}),
+        ensure_ok(connect(Node)),
+        ensure_ok(copy_schema(node())),
+        copy_tables(),
+        ensure_ok(wait_for(tables)),
+        Joined(Monitor)
+    after
+        ets:delete(Tab)
+    end.
+
+%% The observer must belong to this incarnation of the joining schema.
+-spec joining_cluster(node()) -> boolean().
+joining_cluster(Observer) ->
+    whereis(ekka_membership) =:= undefined andalso
+        (copying_tables() orelse joined_mnesia_is_running(probe)) andalso
+        lists:member(Observer, mnesia:table_info(schema, active_replicas)).
+
+copying_tables() ->
+    try ets:lookup(ekka_join_copy, monitor) of
+        [{monitor, Pid}] when is_pid(Pid) -> whereis(mnesia_monitor) =:= Pid;
+        _ -> false
+    catch
+        error:badarg -> false
+    end.
 
 %% @doc Cluster Info
 -spec(cluster_info() -> map()).

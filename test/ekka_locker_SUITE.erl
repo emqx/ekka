@@ -71,7 +71,11 @@ t_quorum_acquire_rejects_incomplete_ring(_) ->
     ?assertEqual({true, [Node]}, ekka_locker:acquire(?SERVER, resource, quorum)),
     ok = meck:expect(ekka_membership, ring, fun(_) -> [Known, Unknown] end),
     ok = meck:expect(ekka_membership, nodelist, fun(_) -> [Node] end),
-    ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)).
+    ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)),
+    %% No saved quorum for a lock acquired before the upgrade.
+    ?assertEqual({true, [Node]}, ekka_locker:acquire(?SERVER, resource, local)),
+    ?assertEqual({true, [Node]}, ekka_locker:release(?SERVER, resource, quorum)),
+    ?assertEqual([], ets:lookup(?SERVER, resource)).
 
 t_acquire_release_all(_) ->
     Node = node(),

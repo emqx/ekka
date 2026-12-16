@@ -17,6 +17,7 @@
 -module(ekka_ring).
 
 -include("ekka.hrl").
+-include("ekka_quorum.hrl").
 
 -export([ find_node/2
         , find_nodes/2
@@ -52,8 +53,7 @@ next_member(Hash, Head, [_|Ring]) ->
 
 -spec(find_nodes(key(), ring()) -> list(node())).
 find_nodes(Key, Ring) ->
-    Count = min(quorum(Ring), length(Ring)),
-    find_nodes(Key, Count, Ring).
+    find_nodes(Key, ?QUORUM_SIZE(length(Ring)), Ring).
 
 -spec(find_nodes(key(), pos_integer(), ring()) -> list(node())).
 find_nodes(Key, Count, Ring) ->
@@ -80,12 +80,6 @@ split_ring(Hash, [M = #member{hash = MHash}|Ring], Left, Right) ->
     case Hash =< MHash of
         true  -> split_ring(Hash, Ring, Left, [M|Right]);
         false -> split_ring(Hash, Ring, [M|Left], Right)
-    end.
-
-quorum(Ring) ->
-    case length(Ring) div 2 + 1 of
-        N when N > 3 -> 3;
-        N -> N
     end.
 
 phash(Key) -> erlang:phash2(Key, ?BASE).

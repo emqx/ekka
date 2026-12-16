@@ -19,6 +19,7 @@
 -behaviour(gen_server).
 
 -include("ekka.hrl").
+-include("ekka_quorum.hrl").
 
 -export([start_link/0, stop/0]).
 -export([upgrade_membership_table/0]).
@@ -105,8 +106,32 @@ ring() ->
     lists:keysort(#member.hash, members()).
 
 -spec(ring(up | down) -> [member()]).
-ring(Status) ->
-    lists:keysort(#member.hash, members(Status)).
+ring(up) ->
+    Up = up_ring(),
+    case lists:all(fun is_known/1, Up) of
+        true -> Up;
+        false ->
+            %% A first mnesia_up may still be checking a join. Wait for that
+            %% decision, but never drop an unconfirmed member on timeout.
+            try gen_server:call(?SERVER, up_ring, 1000) of
+                Ring when is_list(Ring) -> Ring;
+                _ -> []
+            catch exit:_ -> []
+            end
+    end;
+ring(down) ->
+    lists:keysort(#member.hash, members(down)).
+
+up_ring() ->
+    {Up, Others} = lists:partition(fun(M) -> M#member.status =:= up end, members()),
+    %% Inserting nodes preserves the first existing successor of each key
+    %% unless enough joiners precede it to fill the entire new quorum.
+    Pending = length([N || #member{node = N, status = joining, mnesia = running,
+                                   guid = undefined} <- Others]),
+    case Pending > 0 andalso Pending >= ?QUORUM_SIZE(length(Up) + Pending) of
+        true -> [];
+        false -> lists:keysort(#member.hash, Up)
+    end.
 
 -spec(local_member() -> member() | false).
 local_member() ->
@@ -299,6 +324,9 @@ init([]) ->
 with_hash(Member = #member{node = Node, guid = Guid}) ->
     Member#member{hash = erlang:phash2({Node, Guid}, trunc(math:pow(2, 32) - 1))}.
 
+handle_call(up_ring, _From, State) ->
+    reply(up_ring(), State);
+
 handle_call(upgrade_membership_table, _From, State) ->
     Tab = table(),
     case ets:info(Tab, read_concurrency) of
@@ -351,7 +379,7 @@ handle_cast({node_up, Node}, State) ->
     ?LOG(info, "Node ~s up", [Node]),
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
-            update_member(Node, up, ekka_mnesia:cluster_status(Node));
+            member_up(Node, ekka_mnesia:cluster_status(Node));
         false -> ignore
     end,
     notify({node, up, Node}, State),
@@ -371,8 +399,11 @@ handle_cast({node_down, Node}, State) ->
 
 handle_cast({joining, Node}, State) ->
     ?LOG(info, "Node ~s joining", [Node]),
-    Member = member_or_placeholder(Node, joining),
-    insert(Member#member{status = joining}),
+    case lookup(Node) of
+        [] -> insert(#member{node = Node, status = joining});
+        [#member{guid = undefined}] -> ok;
+        [Member] -> insert(Member#member{status = joining})
+    end,
     notify({node, joining, Node}, State),
     {noreply, State};
 
@@ -408,7 +439,7 @@ handle_cast({leaving, Node}, State) ->
 
 handle_cast({mnesia_up, Node}, State) ->
     ?LOG(info, "Mnesia ~s up", [Node]),
-    update_member(Node, up, running),
+    member_up(Node, running),
     spawn(?MODULE, pong, [Node, local_member()]),
     notify({mnesia, up, Node}, State),
     {noreply, State};
@@ -418,6 +449,8 @@ handle_cast({mnesia_down, Node}, State) ->
     case lookup(Node) of
         [#member{status = leaving}] ->
             ets:delete(table(), Node);
+        [Member = #member{status = joining, guid = undefined}] ->
+            insert(Member#member{status = up, mnesia = stopped});
         [Member] ->
             insert(Member#member{mnesia = stopped});
         [] -> ignore
@@ -441,6 +474,13 @@ handle_info({'DOWN', _MRef, process, DownPid, _Reason},
             State = #state{monitors = Monitors}) ->
     Left = [M || M = {{_, Pid}, _} <- Monitors, Pid =/= DownPid],
     {noreply, State#state{monitors = Left}};
+
+handle_info({check_join, Node, Stamp}, State) ->
+    case lookup(Node) of
+        [#member{status = joining, ltime = Stamp} = Member] -> check_join(Member);
+        _ -> ok
+    end,
+    {noreply, State};
 
 handle_info(Info, State) ->
     ?LOG(error, "Unexpected info: ~p", [Info]),
@@ -469,9 +509,32 @@ member_or_placeholder(Node, Status) ->
         [] -> #member{node = Node, status = Status}
     end.
 
-update_member(Node, Status, Mnesia) ->
-    Member = member_or_placeholder(Node, Status),
-    insert(Member#member{status = Status, mnesia = Mnesia}).
+member_up(Node, Mnesia) ->
+    case lookup(Node) of
+        [] when Mnesia =:= running ->
+            %% Publish the incomplete member first. A recovering peer must
+            %% block quorum acquisition until we know this is a fresh join.
+            Member = #member{node = Node, status = up, mnesia = running},
+            insert(Member),
+            check_join(Member);
+        [#member{status = joining, guid = undefined, mnesia = running}] when Mnesia =:= running ->
+            ok;
+        _ ->
+            Member = member_or_placeholder(Node, up),
+            insert(Member#member{status = up, mnesia = Mnesia})
+    end.
+
+%% Only an explicit join can stay outside the up ring until its ping arrives.
+check_join(Member = #member{node = Node}) ->
+    case rpc:call(Node, ekka_mnesia, joining_cluster, [node()], 1000) of
+        true ->
+            Stamp = erlang:timestamp(),
+            ets:insert(table(), Member#member{status = joining, ltime = Stamp}),
+            %% A failed copy may never send a ping.
+            erlang:send_after(1000, self(), {check_join, Node, Stamp});
+        _ ->
+            insert(Member#member{status = up})
+    end.
 
 insert(Member) ->
     ets:insert(table(), Member#member{ltime = erlang:timestamp()}).
