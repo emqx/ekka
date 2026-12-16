@@ -192,7 +192,48 @@ copy_schema(Node) ->
 
 %% @doc Force to delete schema.
 delete_schema() ->
-    mnesia:delete_schema([node()]).
+    %% OTP 24 reads the schema for backend suffixes before purging the directory.
+    %% Run the local delete in this process so that read uses our lock requester.
+    true = mnesia_schema:lock_schema(),
+    try
+        delete_locked_schema()
+    after
+        mnesia_schema:unlock_schema()
+    end.
+
+delete_locked_schema() ->
+    %% global tracks holders, not recursion depth. Keep a second holder across
+    %% the internal read's unlock until the last schema file has been deleted.
+    Owner = self(),
+    {Holder, Ref} = spawn_monitor(fun() -> hold_schema_lock(Owner) end),
+    receive
+        {locked, Holder} ->
+            try
+                mnesia_schema:delete_schema2()
+            after
+                Holder ! release,
+                receive
+                    {'DOWN', Ref, process, Holder, normal} -> ok;
+                    {'DOWN', Ref, process, Holder, Reason} -> error({schema_lock_lost, Reason})
+                end
+            end;
+        {'DOWN', Ref, process, Holder, Reason} ->
+            {error, {schema_lock_unavailable, Reason}}
+    end.
+
+hold_schema_lock(Owner) ->
+    Ref = monitor(process, Owner),
+    Lock = {{mnesia_table_lock, schema}, Owner},
+    true = global:set_lock(Lock, [node()], 0),
+    try
+        Owner ! {locked, self()},
+        receive
+            release -> ok;
+            {'DOWN', Ref, process, Owner, _} -> ok
+        end
+    after
+        global:del_lock(Lock, [node()])
+    end.
 
 %% @doc Delete schema copy
 del_schema_copy(Node) ->
