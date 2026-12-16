@@ -222,10 +222,18 @@ join_with(Node, Nodes, DeadNodes) ->
     ?LOG(info, "joining with ~p", [Node]),
     %% Recheck the election under the join locks without re-entering the provider.
     StillPreferred = fun() ->
-        no_seed_reply(DeadNodes) andalso select_target(Nodes) =:= Node
+        no_seed_reply(DeadNodes)
+            andalso no_other_target(Node, Nodes)
+            andalso select_target(Nodes) =:= Node
             andalso still_disconnected(DeadNodes)
     end,
     ekka_cluster:join(Node, {auto, StillPreferred}).
+
+%% A late seed can win the election before another target's first join is
+%% visible in its schema. Check before rereading schemas, while holding our target.
+no_other_target(Target, Nodes) ->
+    Incoming = {{ekka_join, '_'}, incoming, '_'},
+    all_reply(lists:delete(Target, Nodes), ets, match_object, [global_locks, Incoming], []).
 
 no_seed_reply([]) ->
     true;

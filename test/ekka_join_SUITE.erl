@@ -11,10 +11,16 @@
 suite() -> [{timetrap, {seconds, 60}}].
 all() -> ekka_ct:all(?MODULE).
 
-init_per_testcase(_, Config) ->
-    Nodes = [ekka_ct:start_slave(ekka, Name) || Name <- [join_a, join_b, join_c, join_d]],
-    [ok = ekka_ct:wait_running(N) || N <- Nodes],
+init_per_testcase(Case, Config) ->
+    Nodes = [start_peer(Name, Case) || Name <- [join_a, join_b, join_c, join_d]],
     [{nodes, Nodes} | Config].
+
+start_peer(join_c, Case) when Case =:= t_late_seed_changes_target; Case =:= t_late_seed_same_target ->
+    ekka_ct:start_slave(node, join_c);
+start_peer(Name, _) ->
+    Node = ekka_ct:start_slave(ekka, Name),
+    ok = ekka_ct:wait_running(Node),
+    Node.
 
 end_per_testcase(_, Config) ->
     [catch ekka_ct:stop_slave(N) || N <- proplists:get_value(nodes, Config)],
@@ -162,6 +168,49 @@ t_fresh_seed_forms_cluster(Config) ->
         ekka_ct:stop_slave(X)
     end.
 
+t_late_seed_changes_target(Config) ->
+    Nodes = [A, B, C, D] = proplists:get_value(nodes, Config),
+    %% C starts later, but its clock puts it ahead of A in the election.
+    #member{guid = Guid} = rpc:call(A, ekka_membership, local_member, []),
+    Earlier = ekka_guid:timestamp(Guid) - 1,
+    mock(C, ekka_guid, gen, fun() -> <<Earlier:64, 0:64>> end),
+    with_pending_join(Nodes, fun() ->
+        ok = rpc:call(C, meck, unload, [ekka_guid]),
+        ?assertEqual(error, discover(D, Nodes)),
+        assert_view(C, [C]),
+        assert_view(D, [D]),
+        assert_free(C),
+        assert_free(D)
+    end),
+    assert_view(B, [A, B]),
+    ?assertEqual(ok, discover(D, Nodes)),
+    ?assertEqual(ok, discover(C, Nodes)),
+    [assert_view(N, Nodes) || N <- Nodes].
+
+t_late_seed_same_target(Config) ->
+    Nodes = [A, B, C, D] = proplists:get_value(nodes, Config),
+    with_pending_join(Nodes, fun() ->
+        ?assertEqual(ok, discover(D, Nodes)),
+        assert_view(D, [A, D])
+    end),
+    assert_view(B, [A, B, D]),
+    ?assertEqual(ok, discover(C, Nodes)),
+    [assert_view(N, Nodes) || N <- Nodes].
+
+%% B has committed to A but has not yet made that choice visible in the schema.
+with_pending_join([A, B, C, D] = Nodes, Check) ->
+    install_guard(B),
+    install_guard(D),
+    Args = [ekka_cluster_static, [{seeds, Nodes}]],
+    First = pause_prepare(B, ekka_autocluster, discover_and_join, Args),
+    try
+        ?assertEqual(aborted, probe(A)),
+        ok = rpc:call(C, ekka, start, []),
+        Check()
+    after
+        finish_join(First)
+    end.
+
 t_failed_cluster_probe(Config) ->
     [A, B, C, D] = proplists:get_value(nodes, Config),
     ok = rpc:call(D, ekka, join, [C]),
@@ -245,9 +294,9 @@ t_shared_target(Config) ->
     ?assertEqual(undefined, rpc:call(C, erlang, whereis, [ekka_membership])),
     Second = start_copy(D, Seeds),
     assert_busy(B, A, B),
-    finish_copy(First),
+    finish_join(First),
     assert_busy(B, A, B),
-    finish_copy(Second),
+    finish_join(Second),
     assert_free(B),
     ?assertEqual(ignore, rpc:call(B, ekka_cluster, join, [A, auto])),
     [assert_view(N, [B, C, D]) || N <- [B, C, D]],
@@ -257,27 +306,19 @@ t_outgoing_blocks_incoming(Config) ->
     [A, B, C, _] = proplists:get_value(nodes, Config),
     install_guard(B),
     install_guard(C),
-    Parent = self(),
-    Prepare = fun(join) ->
-        Parent ! {prepared, self()},
-        receive continue -> application:stop(ekka) after 10000 -> error(timeout) end
-    end,
     Reboot = fun() ->
         assert_free(A),
         assert_free(B),
         ?assertEqual(free, global:trans({{route_cleanup, B}, make_ref()}, fun() -> free end, [B], 0)),
         ekka:start_for_application()
     end,
-    ok = rpc:call(B, ekka, callback, [prepare, Prepare]),
     ok = rpc:call(B, ekka, callback, [reboot, Reboot]),
-    Pending = rpc:async_call(B, ekka, join, [A]),
-    Pid = receive {prepared, P} -> P after 5000 -> error(not_prepared) end,
+    Pending = pause_prepare(B, ekka, join, [A]),
     assert_busy(C, B, B),
     assert_busy(A, B, A),
     assert_free(C),
     assert_view(C, [C]),
-    Pid ! continue,
-    ?assertEqual({value, ok}, rpc:nb_yield(Pending, 10000)),
+    finish_join(Pending),
     assert_free(A),
     assert_view(B, [A, B]).
 
@@ -370,6 +411,19 @@ wait_free(Node, N) ->
         aborted -> timer:sleep(10), wait_free(Node, N - 1)
     end.
 
+pause_prepare(Node, Mod, Fun, Args) ->
+    Parent = self(),
+    Prepare = fun(join) ->
+        Parent ! {prepared, self()},
+        receive continue -> application:stop(ekka) after 10000 -> error(timeout) end
+    end,
+    ok = rpc:call(Node, ekka, callback, [prepare, Prepare]),
+    Ref = rpc:async_call(Node, Mod, Fun, Args),
+    receive
+        {prepared, Pid} when node(Pid) =:= Node -> {Pid, Ref}
+    after 5000 -> error({not_prepared, Node, rpc:nb_yield(Ref, 0)})
+    end.
+
 %% Pause inside copy_tables, after the schema is visible to the next joiner.
 start_copy(From, Seeds) ->
     App = {application, copy_barrier, [{vsn, "1"}, {modules, [?MODULE]}, {env, [{test, self()}]}]},
@@ -386,6 +440,6 @@ pause_copy() ->
     Parent ! {copying, self()},
     receive continue -> ok after 15000 -> error(copy_timeout) end.
 
-finish_copy({Pid, Ref}) ->
+finish_join({Pid, Ref}) ->
     Pid ! continue,
     ?assertEqual({value, ok}, rpc:nb_yield(Ref, 10000)).
