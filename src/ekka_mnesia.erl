@@ -32,6 +32,7 @@
         , join_cluster/2
         , join_admission/1
         , join_and_reboot/3
+        , joining_cluster/1
         , ensure_started/0
         , ensure_stopped/0
         , connect/1
@@ -332,11 +333,32 @@ do_join(Node) ->
     ensure_ok(delete_schema()),
     %% Start mnesia and cluster to node
     ensure_ok(start_and_wait()),
-    ensure_ok(connect(Node)),
-    ensure_ok(copy_schema(node())),
-    %% Copy tables
-    copy_tables(),
-    ensure_ok(wait_for(tables)).
+    %% The owner and its marker disappear together even if the join is killed.
+    Tab = ets:new(ekka_join_copy, [named_table, protected]),
+    try
+        ets:insert(Tab, {monitor, whereis(mnesia_monitor)}),
+        ensure_ok(connect(Node)),
+        ensure_ok(copy_schema(node())),
+        copy_tables(),
+        ensure_ok(wait_for(tables))
+    after
+        ets:delete(Tab)
+    end.
+
+%% The observer must belong to this incarnation of the joining schema.
+-spec joining_cluster(node()) -> boolean().
+joining_cluster(Observer) ->
+    whereis(ekka_membership) =:= undefined andalso
+        (copying_tables() orelse joined_mnesia_is_running()) andalso
+        lists:member(Observer, mnesia:table_info(schema, active_replicas)).
+
+copying_tables() ->
+    try ets:lookup(ekka_join_copy, monitor) of
+        [{monitor, Pid}] when is_pid(Pid) -> whereis(mnesia_monitor) =:= Pid;
+        _ -> false
+    catch
+        error:badarg -> false
+    end.
 
 %% @doc Cluster Info
 -spec(cluster_info() -> map()).

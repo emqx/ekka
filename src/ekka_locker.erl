@@ -145,7 +145,8 @@ acquire(Name, Resource, quorum, Piggyback) when is_atom(Name) ->
     case complete_ring(Ring) of
         true ->
             Nodes = ekka_ring:find_nodes(Resource, Ring),
-            acquire_locks(Nodes, Name, lock_obj(Resource), Piggyback);
+            Result = acquire_locks(Nodes, Name, lock_obj(Resource), Piggyback),
+            remember_quorum(Name, Resource, Nodes, Result);
         false ->
             %% A partial ring can select a different lock quorum on each node.
             {false, [{node(), incomplete_membership}]}
@@ -154,6 +155,17 @@ acquire(Name, Resource, quorum, Piggyback) when is_atom(Name) ->
 acquire(Name, Resource, all, Piggyback) when is_atom(Name) ->
     acquire_locks(ekka_membership:nodelist(up),
                  Name, lock_obj(Resource), Piggyback).
+
+%% A join can change the quorum before this owner releases the lock.
+remember_quorum(Name, Resource, Nodes, {true, _} = Result) ->
+    Key = {?MODULE, Name, Resource},
+    case put(Key, Nodes) of
+        undefined -> ok;
+        Held -> put(Key, lists:usort(Held ++ Nodes))
+    end,
+    Result;
+remember_quorum(_, _, _, Failure) ->
+    Failure.
 
 complete_ring(Ring) ->
     Ring =/= [] andalso lists:all(fun known_member/1, Ring).
@@ -222,13 +234,16 @@ release(Name, Resource, leader) ->
         Res -> Res
     end;
 release(Name, Resource, quorum) ->
-    Ring = ekka_membership:ring(up),
-    Nodes = case complete_ring(Ring) of
+    Nodes = case erase({?MODULE, Name, Resource}) of
+        undefined ->
+            %% The owner may have acquired the lock before a hot upgrade.
+            Ring = ekka_membership:ring(up),
+            case complete_ring(Ring) of
                 true -> ekka_ring:find_nodes(Resource, Ring);
-                %% Release may follow an acquisition made with a complete ring.
-                %% Contact all up members rather than guess its former quorum.
                 false -> ekka_membership:nodelist(up)
-            end,
+            end;
+        Held -> Held
+    end,
     release_locks(Nodes, Name, lock_obj(Resource));
 release(Name, Resource, all) ->
     release_locks(ekka_membership:nodelist(up), Name, lock_obj(Resource)).

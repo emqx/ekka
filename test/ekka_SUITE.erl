@@ -160,7 +160,7 @@ t_nodelist(_) ->
     N1 = ekka_ct:start_slave(ekka, n1),
     ok = ekka_ct:wait_running(N1),
     ok = rpc:call(N1, ekka, join, [N0]),
-    [N0, N1] = lists:sort(ekka:nodelist(up)),
+    ok = wait_for_up([N0, N1]),
     ok = rpc:call(N1, ekka, leave, []),
     [N0] = lists:sort(ekka:nodelist()),
     ok = ekka_ct:stop_slave(N1).
@@ -186,6 +186,7 @@ t_lock_unlock_all(_) ->
     N1 = ekka_ct:start_slave(ekka, n1),
     ok = ekka_ct:wait_running(N1),
     ok = rpc:call(N1, ekka, join, [N0]),
+    ok = wait_for_up([N0, N1]),
     {true, Nodes} = ekka:lock(resource, all),
     {true, Nodes} = ekka:unlock(resource, all),
     {true, Nodes} = ekka:lock(resource, all),
@@ -194,3 +195,5 @@ t_lock_unlock_all(_) ->
     ok = rpc:call(N1, ekka, leave, []),
     ok = ekka_ct:stop_slave(N1).
 
+wait_for_up(Nodes) ->
+    snabbkaffe:retry(50, 100, fun() -> ?assertEqual(Nodes, lists:sort(ekka:nodelist(up))) end).
