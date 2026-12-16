@@ -4,6 +4,7 @@
 -compile(nowarn_export_all).
 
 -include_lib("eunit/include/eunit.hrl").
+-include("ekka.hrl").
 
 -copy_mnesia({pause_copy, []}).
 
@@ -46,21 +47,75 @@ t_external_seed(Config) ->
 
 t_stale_discovery(Config) ->
     [A, B, C, _] = proplists:get_value(nodes, Config),
-    Parent = self(),
-    Guard = fun(_, [Target], Action) ->
-        Parent ! {selected, self(), Target},
-        receive continue -> Action() after 10000 -> error(timeout) end
-    end,
-    ok = rpc:call(B, ekka, callback, [membership_guard, Guard]),
-    Pending = rpc:async_call(B, ekka_cluster, join, [A, auto]),
-    Pid = receive {selected, P, A} -> P after 5000 -> error(not_selected) end,
-    assert_free(A),
-    assert_free(B),
+    {Pid, Pending} = pause_join(B, A, ekka_cluster, join, [A, auto]),
     ok = rpc:call(C, ekka, join, [B]),
     Pid ! continue,
     ?assertEqual({value, ignore}, rpc:nb_yield(Pending, 5000)),
     assert_view(A, [A]),
     [assert_view(N, [B, C]) || N <- [B, C]].
+
+t_stale_target(Config) ->
+    Nodes = [A, B, C, D] = proplists:get_value(nodes, Config),
+    Monitor = rpc:call(C, erlang, whereis, [mnesia_monitor]),
+    ?assert(is_pid(Monitor)),
+    %% Only D's membership changes in C's view while C waits to join B.
+    {Pid, Pending} = pause_without_oldest(C, B, Nodes),
+    ?assertEqual(ok, discover(D, Nodes)),
+    assert_view(D, [A, D]),
+    Pid ! continue,
+    ?assertEqual({value, error}, rpc:nb_yield(Pending, 5000)),
+    ?assertEqual(Monitor, rpc:call(C, erlang, whereis, [mnesia_monitor])),
+    assert_view(C, [C]),
+    assert_view(B, [B]),
+    assert_free(C),
+    assert_free(B),
+    ok = rpc:call(C, meck, unload, [ekka_node]),
+    ?assertEqual(ok, discover(C, Nodes)),
+    ?assertEqual(ok, discover(B, Nodes)),
+    [assert_view(N, Nodes) || N <- Nodes].
+
+t_recovered_seed(Config) ->
+    Nodes = [A, B, C, _] = proplists:get_value(nodes, Config),
+    {Pid, Pending} = pause_without_oldest(C, B, Nodes),
+    ok = rpc:call(C, meck, unload, [ekka_node]),
+    Pid ! continue,
+    ?assertEqual({value, error}, rpc:nb_yield(Pending, 5000)),
+    assert_view(C, [C]),
+    assert_view(B, [B]),
+    ?assertEqual(ok, discover(C, Nodes)),
+    assert_view(C, [A, C]).
+
+t_failed_cluster_probe(Config) ->
+    [A, B, C, D] = proplists:get_value(nodes, Config),
+    ok = rpc:call(D, ekka, join, [C]),
+    Seeds = [A, B, C],
+    stopped = rpc:call(C, mnesia, stop, []),
+    ?assertMatch({[[A], [B], {badrpc, _}], []},
+                 rpc:multicall(Seeds, mnesia, table_info, [schema, all_nodes], 5000)),
+    ?assertEqual(error, discover(B, Seeds)),
+    assert_view(A, [A]),
+    assert_view(B, [B]),
+    ok = rpc:call(C, ekka_mnesia, ensure_started, []),
+    ok = rpc:call(C, mnesia, wait_for_tables, [[ekka_member_removal], 5000]),
+    ?assertEqual(ok, discover(B, Seeds)),
+    assert_view(B, [B, C, D]).
+
+t_incomplete_member_list(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    Seeds = [A, B, C],
+    mock(A, ekka_membership, local_member, fun() -> exit(membership_unavailable) end),
+    ?assertEqual(error, discover(C, Seeds)),
+    assert_view(C, [C]),
+    OtherMember = rpc:call(B, ekka_membership, local_member, []),
+    [begin
+        ok = rpc:call(A, meck, expect, [ekka_membership, local_member, fun() -> Reply end]),
+        ?assertEqual(error, discover(C, Seeds)),
+        assert_view(C, [C])
+    end || Reply <- [false, #member{node = A}, OtherMember]],
+    ok = rpc:call(A, meck, unload, [ekka_membership]),
+    ?assertEqual(ok, discover(C, Seeds)),
+    assert_view(C, [A, C]),
+    assert_view(B, [B]).
 
 t_retry_busy_target(Config) ->
     [A, B, _, _] = proplists:get_value(nodes, Config),
@@ -167,6 +222,32 @@ t_release_on_failure(Config) ->
 discover(Node, Seeds) ->
     rpc:call(Node, ekka_autocluster, discover_and_join, [ekka_cluster_static, [{seeds, Seeds}]]).
 
+mock(Node, Mod, Fun, Expectation) ->
+    ok = rpc:call(Node, meck, new, [Mod, [no_link, passthrough]]),
+    ok = rpc:call(Node, meck, expect, [Mod, Fun, Expectation]).
+
+pause_without_oldest(Node, Target, [Oldest | _] = Seeds) ->
+    mock(Node, ekka_node, is_aliving, fun
+        (N) when N =:= Oldest -> false;
+        (N) -> meck:passthrough([N])
+    end),
+    Args = [ekka_cluster_static, [{seeds, Seeds}]],
+    pause_join(Node, Target, ekka_autocluster, discover_and_join, Args).
+
+pause_join(Node, Target, Mod, Fun, Args) ->
+    Parent = self(),
+    Guard = fun(_, [Selected], Action) ->
+        Parent ! {selected, self(), Selected},
+        receive continue -> Action() after 10000 -> error(timeout) end
+    end,
+    ok = rpc:call(Node, ekka, callback, [membership_guard, Guard]),
+    Pending = rpc:async_call(Node, Mod, Fun, Args),
+    Pid = receive {selected, P, Target} -> P after 5000 -> error(not_selected) end,
+    ok = rpc:call(Node, application, unset_env, [ekka, {callback, membership_guard}]),
+    assert_free(Node),
+    assert_free(Target),
+    {Pid, Pending}.
+
 assert_view(Node, Expected) ->
     ?assertEqual(lists:sort(Expected), lists:sort(rpc:call(Node, ekka_mnesia, cluster_nodes, [all]))).
 
@@ -201,7 +282,8 @@ wait_free(Node, N) ->
 start_copy(From, Target) ->
     App = {application, copy_barrier, [{vsn, "1"}, {modules, [?MODULE]}, {env, [{test, self()}]}]},
     ok = rpc:call(From, application, load, [App]),
-    Ref = rpc:async_call(From, ekka, join, [Target]),
+    Args = [ekka_cluster_static, [{seeds, [From, Target]}]],
+    Ref = rpc:async_call(From, ekka_autocluster, discover_and_join, Args),
     receive
         {copying, Pid} when node(Pid) =:= From -> {Pid, Ref}
     after 5000 -> error({not_copying, From, rpc:nb_yield(Ref, 0)})

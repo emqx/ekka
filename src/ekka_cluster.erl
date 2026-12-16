@@ -66,10 +66,12 @@ status(Node) -> ekka_mnesia:cluster_status(Node).
 -spec(join(node()) -> ok | ignore | {error, term()}).
 join(Node) -> join(Node, manual).
 
--spec join(node(), manual | auto) -> ok | ignore | {error, term()}.
+-spec join(node(), manual | auto | {auto, fun(() -> boolean())}) -> ok | ignore | {error, term()}.
 join(Node, _) when Node =:= node() ->
     ignore;
-join(Node, Mode) when is_atom(Node), (Mode =:= auto orelse Mode =:= manual) ->
+join(Node, auto) ->
+    join(Node, {auto, fun() -> true end});
+join(Node, Mode) when is_atom(Node) ->
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
             case duplicate_join(Node) of
@@ -84,14 +86,25 @@ join(Node, Mode) when is_atom(Node), (Mode =:= auto orelse Mode =:= manual) ->
             end)
     end.
 
-%% Recheck under both join locks. A singleton may have accepted a peer since discovery.
+%% Both local membership and the preferred target can change while entering the guard.
 prepare_join(Node, Mode) ->
-    case Mode =:= auto andalso ekka_mnesia:is_node_in_cluster() of
+    case validate_join(Node, Mode) of
+        ok -> with_running_target(Node, fun() -> prepare(join) end);
+        Result -> Result
+    end.
+
+validate_join(Node, manual) ->
+    case ekka_mnesia:is_node_in_cluster(Node) of
+        true -> duplicate_join(Node);
+        false -> ok
+    end;
+validate_join(_, {auto, StillPreferred}) ->
+    case ekka_mnesia:is_node_in_cluster() of
         true -> ignore;
         false ->
-            case ekka_mnesia:is_node_in_cluster(Node) of
-                true -> duplicate_join(Node);
-                false -> with_running_target(Node, fun() -> prepare(join) end)
+            case StillPreferred() of
+                true -> ok;
+                false -> {error, cluster_view_changed}
             end
     end.
 

@@ -195,6 +195,35 @@ t_first_etcd_member_registers(_Config) ->
         application:unset_env(ekka, test_etcd_nodes)
     end.
 
+t_etcd_retries_after_discovering_only_self(_Config) ->
+    ok = snabbkaffe:start_trace(),
+    {ok, _} = start_etcd_server(2379),
+    Older = ekka_ct:start_slave(ekka, older),
+    Joiner = ekka_ct:start_slave(ekka, joiner),
+    try
+        ok = set_app_env(Joiner, {etcd, ?ETCD_OPTIONS}),
+        ok = application:set_env(ekka, test_etcd_nodes, [atom_to_list(Joiner)]),
+        {ok, {ok, #{?snk_meta := #{pid := Worker}}}} = ?wait_async_action(
+            rpc:call(Joiner, ekka, autocluster, []),
+            #{?snk_kind := ekka_maybe_run_app_again, ?snk_meta := #{node := Joiner},
+              node_in_cluster := false, no_nodes_outside := true}, 5000),
+        assert_cluster_nodes_equal([Joiner], Joiner),
+        Ref = monitor(process, Worker),
+        Nodes = [Older, Joiner],
+        ok = application:set_env(ekka, test_etcd_nodes, [atom_to_list(N) || N <- Nodes]),
+        receive
+            {'DOWN', Ref, process, Worker, Reason} -> ?assertEqual(normal, Reason)
+        after 15000 -> error(autocluster_timeout)
+        end,
+        assert_cluster_nodes_equal(Nodes, Joiner),
+        assert_cluster_nodes_equal(Nodes, Older)
+    after
+        ekka_ct:stop_slave(Joiner),
+        ekka_ct:stop_slave(Older),
+        stop_etcd_server(2379),
+        application:unset_env(ekka, test_etcd_nodes)
+    end.
+
 t_autocluster_via_etcd(_Config) ->
     {ok, _} = start_etcd_server(2379),
     N1 = ekka_ct:start_slave(ekka, n1),
