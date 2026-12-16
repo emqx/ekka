@@ -285,9 +285,9 @@ t_autocluster_retry_when_missing_nodes(Config) ->
     assert_cluster_nodes_equal([ThisNode], ThisNode),
     %% Restoring discovery on the peers must not make either of them leave.
     ct:pal("testing cluster without failure"),
-    ok = rpc:call(N1, meck, unload, [ekka_node]),
-    ok = rpc:call(N2, meck, unload, [ekka_node]),
-    ok = meck:unload(ekka_node),
+    ok = rpc:call(N1, meck, unload, [ekka_cluster_etcd]),
+    ok = rpc:call(N2, meck, unload, [ekka_cluster_etcd]),
+    ok = meck:unload(ekka_cluster_etcd),
     ok = wait_for_node(N1),
     AllNodes = [ThisNode, N1, N2],
     assert_cluster_nodes_equal(AllNodes, ThisNode),
@@ -402,23 +402,14 @@ setup_cover(Node) ->
     ok.
 
 mock_autocluster_failure(Nodes) ->
-    ThisNode = node(),
-    lists:foreach(
-      fun(Node) ->
-              ok = rpc:call(Node, meck, new,
-                            [ekka_node, [no_link, passthrough, no_history, non_strict]]),
-              ok = rpc:call(Node, meck, expect,
-                            [ekka_node, is_aliving,
-                             fun(N) ->
-                                     N =/= ThisNode
-                             end])
-      end,
-      Nodes),
-    ok = meck:new(ekka_node, [no_link, passthrough, no_history, non_strict]),
-    ok = meck:expect(ekka_node, is_aliving,
-                     fun(N) ->
-                             N =:= ThisNode
-                     end),
+    %% The controller stays connected to both peers throughout the test.
+    %% Model the unreachable seed with an actual offline address.
+    [begin
+        Visible = case N =:= node() of true -> [N]; false -> Nodes end,
+        ok = rpc:call(N, meck, new, [ekka_cluster_etcd, [no_link, passthrough]]),
+        ok = rpc:call(N, meck, expect, [ekka_cluster_etcd, discover,
+            fun(_) -> {ok, ['offline@127.0.0.1' | Visible]} end])
+    end || N <- [node() | Nodes]],
     ok.
 
 assert_cluster_nodes_equal(ExpectedNodes0, Node) ->

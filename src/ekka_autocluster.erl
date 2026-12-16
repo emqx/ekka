@@ -222,50 +222,94 @@ join_with(Node, Nodes, DeadNodes) ->
     ?LOG(info, "joining with ~p", [Node]),
     %% Recheck the election under the join locks without re-entering the provider.
     StillPreferred = fun() ->
-        still_unreachable(DeadNodes) andalso select_target(Nodes) =:= Node
+        no_seed_reply(DeadNodes) andalso select_target(Nodes) =:= Node
+            andalso still_disconnected(DeadNodes)
     end,
     ekka_cluster:join(Node, {auto, StillPreferred}).
 
-still_unreachable([]) ->
+no_seed_reply([]) ->
     true;
-still_unreachable(Nodes) ->
-    %% Bound the entire check since net_adm:ping/1 has no timeout.
-    rpc:call(node(), lists, any, [fun ekka_node:is_aliving/1, Nodes], ?PROBE_TIMEOUT) =:= false.
+no_seed_reply(Nodes) ->
+    %% Reconnect in parallel. A timeout alone does not contradict a failed ping.
+    {Replies, _} = rpc:multicall(Nodes, erlang, node, [], ?PROBE_TIMEOUT),
+    Replies =:= [].
 
-%% Keep self in the election only if the strategy returned it. A configured
-%% external seed must remain eligible even when the local node started first.
-select_target([Node]) ->
-    Node;
+still_disconnected([]) ->
+    true;
+still_disconnected(Nodes) ->
+    %% A connection can complete after the RPC deadline, during the election.
+    Connected = nodes(connected),
+    not lists:any(fun(N) -> lists:member(N, Connected) end, Nodes).
+
+%% A configured external seed remains eligible even if the local node started first.
+select_target([Self]) when Self =:= node() ->
+    Self;
 select_target(Nodes) ->
     %% db_nodes can open the on-disk schema while a peer is replacing it.
-    %% Use only the in-memory schema, including copies on stopped members.
-    case probe(Nodes, mnesia, table_info, [schema, all_nodes]) of
-        {ok, Replies} ->
-            case [N || {N, Peers} <- lists:zip(Nodes, Replies), Peers =/= [N]] of
-                [] -> find_oldest_node(Nodes);
+    case probe(Nodes, mnesia, table_info, [schema, all_nodes], fun fresh_seeds/2) of
+        {ok, Schemas} ->
+            case [{N, Peers} || {N, Peers} <- Schemas, Peers =/= [N]] of
+                [] -> find_oldest_node(Schemas);
                 Clustered -> find_oldest_node(Clustered)
             end;
         error -> false
     end.
 
-find_oldest_node([Node]) ->
+%% Distribution can start before Mnesia. A stopped node with a persisted
+%% schema could hide an existing cluster and must still veto the election.
+fresh_seeds(Missing, _Ready) ->
+    Nodes = [N || {N, {badrpc, {'EXIT', {aborted, {no_exists, schema, all_nodes}}}}} <- Missing],
+    length(Nodes) =:= length(Missing) andalso
+        all_reply(Nodes, mnesia, system_info, [is_running], no) andalso
+        all_reply(Nodes, mnesia_monitor, use_dir, [], false).
+
+find_oldest_node([]) ->
+    false;
+find_oldest_node([{Node, _}]) ->
     Node;
-find_oldest_node(Nodes) ->
-    case probe(Nodes, ekka_membership, local_member, []) of
-        {ok, Members} -> (ekka_membership:oldest(Members))#member.node;
+find_oldest_node(Schemas) ->
+    Nodes = [N || {N, _} <- Schemas],
+    CanSkip = fun(Missing, Ready) -> copying_peers(Missing, Ready, maps:from_list(Schemas)) end,
+    case probe(Nodes, ekka_membership, local_member, [], CanSkip) of
+        {ok, Members} -> (ekka_membership:oldest([M || {_, M} <- Members]))#member.node;
         error -> false
     end.
 
-probe(Nodes, Mod, Fun, Args) ->
-    {Replies, BadNodes} = rpc:multicall(Nodes, Mod, Fun, Args, ?PROBE_TIMEOUT),
-    %% Remote exceptions appear in Replies even when BadNodes is empty.
-    Invalid = [N || {N, R} <- lists:zip(Nodes -- BadNodes, Replies), not valid_reply(Fun, N, R)],
-    case BadNodes ++ Invalid of
-        [] -> {ok, Replies};
-        Failed ->
-            ?LOG(info, "Retrying discovery after incomplete ~p:~p replies from ~p", [Mod, Fun, Failed]),
-            error
+%% While copying tables a joiner's membership service is stopped. Only
+%% skip it if a ready peer and the joiner list each other in their schemas.
+copying_peers(Missing, Ready, Schemas) ->
+    Covered = fun
+        ({N, {badrpc, _}}) ->
+            Peers = maps:get(N, Schemas),
+            lists:any(fun({Peer, _}) ->
+                lists:member(Peer, Peers) andalso lists:member(N, maps:get(Peer, Schemas))
+            end, Ready);
+        (_) -> false
+    end,
+    lists:all(Covered, Missing) andalso
+        all_reply([N || {N, _} <- Missing], erlang, whereis, [ekka_membership], undefined).
+
+all_reply(Nodes, Mod, Fun, Args, Expected) ->
+    rpc:multicall(Nodes, Mod, Fun, Args, ?PROBE_TIMEOUT) =:=
+        {lists:duplicate(length(Nodes), Expected), []}.
+
+probe(Nodes, Mod, Fun, Args, CanSkip) ->
+    case rpc:multicall(Nodes, Mod, Fun, Args, ?PROBE_TIMEOUT) of
+        {Replies, []} ->
+            %% Remote exceptions appear in Replies even when BadNodes is empty.
+            {Ready, Missing} = lists:partition(
+                fun({N, R}) -> valid_reply(Fun, N, R) end, lists:zip(Nodes, Replies)),
+            case Missing =:= [] orelse CanSkip(Missing, Ready) of
+                true -> {ok, Ready};
+                false -> incomplete_probe(Mod, Fun, [N || {N, _} <- Missing])
+            end;
+        {_, BadNodes} ->
+            incomplete_probe(Mod, Fun, BadNodes)
     end.
+
+incomplete_probe(Mod, Fun, Nodes) ->
+    ?LOG(info, "Retrying discovery after incomplete ~p:~p replies from ~p", [Mod, Fun, Nodes]),
+    error.
 
 valid_reply(table_info, Node, Peers) when is_list(Peers) ->
     lists:member(Node, Peers) andalso lists:all(fun erlang:is_atom/1, Peers);
