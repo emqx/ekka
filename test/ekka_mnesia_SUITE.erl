@@ -175,3 +175,118 @@ t_diagnosis_tab(_)->
         ok = ekka_ct:stop_slave(N2)
     end,
     ok.
+
+t_delete_schema_after_reader(_) ->
+    with_stopped_mnesia(fun(Node, File) ->
+        %% Pause the remote query after the file check, before DETS opens it.
+        Pause = fun
+            (Test, {in, {'$gen_call', _, {open, schema, _}}}, _) ->
+                Test ! {opening, self()},
+                receive continue -> done after 10000 -> done end;
+            (Test, _, _) -> Test
+        end,
+        ok = rpc:call(Node, sys, install, [dets, {Pause, self()}]),
+        Read = rpc:async_call(Node, mnesia, system_info, [running_db_nodes]),
+        Dets = receive {opening, Pid} -> Pid after 5000 -> error(no_schema_read) end,
+        Delete = try
+            contend_for_schema(Node, ekka_mnesia, delete_schema, [])
+        after
+            Dets ! continue
+        end,
+        ?assertEqual({value, []}, rpc:nb_yield(Read, 5000)),
+        ?assertEqual({value, ok}, rpc:nb_yield(Delete, 5000)),
+        ?assertEqual({error, enoent}, file:read_file_info(File))
+    end).
+
+t_delete_schema_before_reader(_) ->
+    with_stopped_mnesia(fun(Node, File) ->
+        {Delete, Server, _} = pause_purge(Node, File),
+        Read = try
+            contend_for_schema(Node, mnesia, system_info, [running_db_nodes])
+        after
+            Server ! continue
+        end,
+        ?assertEqual({value, ok}, rpc:nb_yield(Delete, 5000)),
+        ?assertEqual({value, []}, rpc:nb_yield(Read, 5000)),
+        ?assertEqual({error, enoent}, file:read_file_info(File))
+    end).
+
+t_delete_schema_owner_down(_) ->
+    with_stopped_mnesia(fun(Node, File) ->
+        {Delete, Server, Deleter} = pause_purge(Node, File),
+        try
+            exit(Deleter, kill),
+            ?assertMatch({value, {badrpc, _}}, rpc:nb_yield(Delete, 5000))
+        after
+            Server ! continue
+        end,
+        ?assertEqual([], rpc:call(Node, mnesia, system_info, [running_db_nodes], 5000)),
+        ?assert(filelib:is_regular(File))
+    end).
+
+%% Pause after OTP has unlocked its own schema read, before it unlinks the file.
+pause_purge(Node, File) ->
+    Dir = filename:dirname(File),
+    Pause = fun
+        (Test, {in, {'$gen_call', {Pid, _}, {list_dir, Path}}}, _) when Path =:= Dir ->
+            Test ! {purging, self(), Pid},
+            receive continue -> done after 10000 -> done end;
+        (Test, _, _) -> Test
+    end,
+    ok = rpc:call(Node, sys, install, [file_server_2, {Pause, self()}]),
+    Delete = rpc:async_call(Node, ekka_mnesia, delete_schema, []),
+    receive
+        {purging, Server, Deleter} -> {Delete, Server, Deleter}
+    after 5000 -> error(no_purge)
+    end.
+
+%% Observe contention directly instead of assuming the second RPC has started.
+contend_for_schema(Node, Mod, Fun, Args) ->
+    Watch = fun
+        (Test, {in, {'$gen_call', _, {set_lock, {{mnesia_table_lock, schema}, _}}}}, _) ->
+            {watching, Test};
+        ({watching, Test}, {out, Granted, _, _}, _) ->
+            Test ! {schema_lock_attempt, Granted}, done;
+        (Test, _, _) -> Test
+    end,
+    ok = rpc:call(Node, sys, install, [global_name_server, {watch_schema, Watch, self()}]),
+    Pending = rpc:async_call(Node, Mod, Fun, Args),
+    receive
+        {schema_lock_attempt, Granted} -> ?assertEqual(false, Granted)
+    after 5000 -> error(no_schema_lock_attempt)
+    end,
+    Pending.
+
+t_delete_schema_failure(_) ->
+    with_stopped_mnesia(fun(Node, File) ->
+        ?assertEqual(ok, rpc:call(Node, ?MODULE, check_delete_failure, [])),
+        ?assert(filelib:is_regular(File))
+    end).
+
+check_delete_failure() ->
+    ok = meck:new(mnesia_schema, [unstick, passthrough]),
+    Probe = fun() ->
+        global:trans({{mnesia_table_lock, schema}, make_ref()}, fun() -> free end, [node()], 0)
+    end,
+    ok = meck:expect(mnesia_schema, delete_schema2, fun() -> {error, denied} end),
+    ?assertEqual({error, denied}, ekka_mnesia:delete_schema()),
+    ?assertEqual(free, Probe()),
+    ok = meck:expect(mnesia_schema, delete_schema2, fun() ->
+        ?assertEqual(aborted, Probe()),
+        meck:exception(error, delete_failed)
+    end),
+    ?assertError(delete_failed, ekka_mnesia:delete_schema()),
+    %% The caller must still be alive, otherwise global releases its locks.
+    ?assertEqual(free, Probe()).
+
+with_stopped_mnesia(Test) ->
+    Node = ekka_ct:start_slave(node, schema_delete),
+    try
+        ok = rpc:call(Node, ekka_mnesia, start, []),
+        ok = rpc:call(Node, ekka_mnesia, ensure_stopped, []),
+        File = rpc:call(Node, mnesia_lib, tab2dat, [schema]),
+        ?assert(filelib:is_regular(File)),
+        Test(Node, File)
+    after
+        ok = ekka_ct:stop_slave(Node)
+    end.

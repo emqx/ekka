@@ -36,11 +36,16 @@
 
 -define(SERVER, ?MODULE).
 
+-ifdef(TEST).
+-export([discover_and_join/2]).
+-endif.
+
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(AutoCluster): " ++ Format, Args)).
 
 %% ms
 -define(DISCOVER_AND_JOIN_RETRY_INTERVAL, 5000).
+-define(PROBE_TIMEOUT, 5000).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% API
@@ -173,27 +178,20 @@ strategy_module(Strategy) ->
 discover_and_join(Mod, Options) ->
     ?tp(ekka_autocluster_discover_and_join, #{mod => Mod}),
     try ekka_cluster_strategy:discover(Mod, Options) of
-        {ok, []} ->
-            ?LOG(info, "Discovery result is empty", []),
-            error;
         {ok, Nodes} ->
-            {AliveNodes, DeadNodes} = lists:partition(
-                                        fun ekka_node:is_aliving/1,
-                                        Nodes),
-            Res = maybe_join(AliveNodes),
+            {AliveNodes, DeadNodes} = lists:partition(fun ekka_node:is_aliving/1, lists:usort(Nodes)),
+            Res = maybe_join(Mod, AliveNodes, DeadNodes),
             ?LOG(debug, "join result: ~p", [Res]),
-            log_error("Register", ekka_cluster_strategy:register(Mod, Options)),
-            case DeadNodes of
-                [] ->
-                    ?LOG(info, "no discovered nodes outside cluster", []),
-                    case Res of
-                        {error, _} -> error;
-                        ok         -> ok;
-                        ignore     -> ignore
-                    end;
-                [_ | _] ->
+            %% The first etcd member must register even when discovery returned no nodes.
+            Registered = ekka_cluster_strategy:register(Mod, Options),
+            log_error("Register", Registered),
+            case {DeadNodes, Registered, Res} of
+                {[_ | _], _, _} ->
                     ?LOG(warning, "discovered nodes outside cluster: ~p", [DeadNodes]),
-                    error
+                    error;
+                {[], {error, _}, _} -> error;
+                {[], _, {error, _}} -> error;
+                {[], _, _} -> Res
             end;
         {error, Reason} ->
             ?LOG(error, "Discovery error: ~p", [Reason]),
@@ -204,38 +202,127 @@ discover_and_join(Mod, Options) ->
             error
     end.
 
--spec maybe_join([node()]) -> ignore | ok | {error, _}.
-maybe_join(Nodes0) ->
-    Nodes = lists:usort(Nodes0),
-    KnownNodes = lists:usort(ekka_mnesia:cluster_nodes(all)),
-    case Nodes =:= KnownNodes of
-        true  ->
-            ?LOG(info, "all discovered nodes already in cluster; ignoring", []),
-            ignore;
-        false ->
-            join_with(find_oldest_node(Nodes -- [node()]))
+-spec maybe_join(module(), [node()], [node()]) -> ignore | ok | {error, _}.
+maybe_join(_, [], _) ->
+    {error, no_member};
+%% A dynamic provider may publish other nodes after first returning only self.
+maybe_join(ekka_cluster_static, [Self], []) when Self =:= node() ->
+    ignore;
+maybe_join(_, Nodes, DeadNodes) ->
+    case ekka_mnesia:is_node_in_cluster() of
+        true -> ignore;
+        false -> join_with(select_target(Nodes), Nodes, DeadNodes)
     end.
 
-join_with(false) ->
+join_with(false, _, _) ->
     {error, no_member};
-join_with(Node) ->
+join_with(Self, _, _) when Self =:= node() ->
+    ok;
+join_with(Node, Nodes, DeadNodes) ->
     ?LOG(info, "joining with ~p", [Node]),
-    ekka_cluster:join(Node).
+    %% Recheck the election under the join locks without re-entering the provider.
+    StillPreferred = fun() ->
+        no_seed_reply(DeadNodes)
+            andalso no_other_target(Node, Nodes)
+            andalso select_target(Nodes) =:= Node
+            andalso still_disconnected(DeadNodes)
+    end,
+    ekka_cluster:join(Node, {auto, StillPreferred}).
 
-find_oldest_node([Node]) ->
-    Node;
-find_oldest_node(Nodes) ->
-    case rpc:multicall(Nodes, ekka_membership, local_member, [], 30000) of
-        {ResL, []} ->
-            case [M || M <- ResL, is_record(M, member)] of
-                [] -> ?LOG(error, "Bad members found on nodes ~p: ~p", [Nodes, ResL]),
-                      false;
-                Members ->
-                    (ekka_membership:oldest(Members))#member.node
+%% A late seed can win the election before another target's first join is
+%% visible in its schema. Check before rereading schemas, while holding our target.
+no_other_target(Target, Nodes) ->
+    Incoming = {{ekka_join, '_'}, incoming, '_'},
+    all_reply(lists:delete(Target, Nodes), ets, match_object, [global_locks, Incoming], []).
+
+no_seed_reply([]) ->
+    true;
+no_seed_reply(Nodes) ->
+    %% Reconnect in parallel. A timeout alone does not contradict a failed ping.
+    {Replies, _} = rpc:multicall(Nodes, erlang, node, [], ?PROBE_TIMEOUT),
+    Replies =:= [].
+
+still_disconnected([]) ->
+    true;
+still_disconnected(Nodes) ->
+    %% A connection can complete after the RPC deadline, during the election.
+    Connected = nodes(connected),
+    not lists:any(fun(N) -> lists:member(N, Connected) end, Nodes).
+
+%% A configured external seed remains eligible even if the local node started first.
+select_target([Self]) when Self =:= node() ->
+    Self;
+select_target(Nodes) ->
+    %% db_nodes can open the on-disk schema while a peer is replacing it.
+    case probe(Nodes, mnesia, table_info, [schema, all_nodes], fun fresh_seeds/2) of
+        {ok, Schemas} ->
+            case [{N, Peers} || {N, Peers} <- Schemas, Peers =/= [N]] of
+                [] -> find_oldest_node(Schemas);
+                Clustered -> find_oldest_node(Clustered)
             end;
-        {ResL, BadNodes} ->
-            ?LOG(error, "Bad nodes found: ~p, ResL: ", [BadNodes, ResL]), false
-   end.
+        error -> false
+    end.
+
+%% Distribution can start before Mnesia. A stopped node with a persisted
+%% schema could hide an existing cluster and must still veto the election.
+fresh_seeds(Missing, _Ready) ->
+    Nodes = [N || {N, {badrpc, {'EXIT', {aborted, {no_exists, schema, all_nodes}}}}} <- Missing],
+    length(Nodes) =:= length(Missing) andalso
+        all_reply(Nodes, mnesia, system_info, [is_running], no) andalso
+        all_reply(Nodes, mnesia_monitor, use_dir, [], false).
+
+find_oldest_node([]) ->
+    false;
+find_oldest_node([{Node, _}]) ->
+    Node;
+find_oldest_node(Schemas) ->
+    Nodes = [N || {N, _} <- Schemas],
+    CanSkip = fun(Missing, Ready) -> copying_peers(Missing, Ready, maps:from_list(Schemas)) end,
+    case probe(Nodes, ekka_membership, local_member, [], CanSkip) of
+        {ok, Members} -> (ekka_membership:oldest([M || {_, M} <- Members]))#member.node;
+        error -> false
+    end.
+
+%% While copying tables a joiner's membership service is stopped. Only
+%% skip it if a ready peer and the joiner list each other in their schemas.
+copying_peers(Missing, Ready, Schemas) ->
+    Covered = fun
+        ({N, {badrpc, _}}) ->
+            Peers = maps:get(N, Schemas),
+            lists:any(fun({Peer, _}) ->
+                lists:member(Peer, Peers) andalso lists:member(N, maps:get(Peer, Schemas))
+            end, Ready);
+        (_) -> false
+    end,
+    lists:all(Covered, Missing) andalso
+        all_reply([N || {N, _} <- Missing], erlang, whereis, [ekka_membership], undefined).
+
+all_reply(Nodes, Mod, Fun, Args, Expected) ->
+    rpc:multicall(Nodes, Mod, Fun, Args, ?PROBE_TIMEOUT) =:=
+        {lists:duplicate(length(Nodes), Expected), []}.
+
+probe(Nodes, Mod, Fun, Args, CanSkip) ->
+    case rpc:multicall(Nodes, Mod, Fun, Args, ?PROBE_TIMEOUT) of
+        {Replies, []} ->
+            %% Remote exceptions appear in Replies even when BadNodes is empty.
+            {Ready, Missing} = lists:partition(
+                fun({N, R}) -> valid_reply(Fun, N, R) end, lists:zip(Nodes, Replies)),
+            case Missing =:= [] orelse CanSkip(Missing, Ready) of
+                true -> {ok, Ready};
+                false -> incomplete_probe(Mod, Fun, [N || {N, _} <- Missing])
+            end;
+        {_, BadNodes} ->
+            incomplete_probe(Mod, Fun, BadNodes)
+    end.
+
+incomplete_probe(Mod, Fun, Nodes) ->
+    ?LOG(info, "Retrying discovery after incomplete ~p:~p replies from ~p", [Mod, Fun, Nodes]),
+    error.
+
+valid_reply(table_info, Node, Peers) when is_list(Peers) ->
+    lists:member(Node, Peers) andalso lists:all(fun erlang:is_atom/1, Peers);
+valid_reply(local_member, Node, #member{node = Node, guid = Guid}) -> is_binary(Guid);
+valid_reply(_, _, _) -> false.
 
 log_error(Format, {error, Reason}) ->
     ?LOG(error, Format ++ " error: ~p", [Reason]);

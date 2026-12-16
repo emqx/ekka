@@ -199,7 +199,48 @@ copy_schema(Node) ->
 
 %% @doc Force to delete schema.
 delete_schema() ->
-    mnesia:delete_schema([node()]).
+    %% OTP 24 reads the schema for backend suffixes before purging the directory.
+    %% Run the local delete in this process so that read uses our lock requester.
+    true = mnesia_schema:lock_schema(),
+    try
+        delete_locked_schema()
+    after
+        mnesia_schema:unlock_schema()
+    end.
+
+delete_locked_schema() ->
+    %% global tracks holders, not recursion depth. Keep a second holder across
+    %% the internal read's unlock until the last schema file has been deleted.
+    Owner = self(),
+    {Holder, Ref} = spawn_monitor(fun() -> hold_schema_lock(Owner) end),
+    receive
+        {locked, Holder} ->
+            try
+                mnesia_schema:delete_schema2()
+            after
+                Holder ! release,
+                receive
+                    {'DOWN', Ref, process, Holder, normal} -> ok;
+                    {'DOWN', Ref, process, Holder, Reason} -> error({schema_lock_lost, Reason})
+                end
+            end;
+        {'DOWN', Ref, process, Holder, Reason} ->
+            {error, {schema_lock_unavailable, Reason}}
+    end.
+
+hold_schema_lock(Owner) ->
+    Ref = monitor(process, Owner),
+    Lock = {{mnesia_table_lock, schema}, Owner},
+    true = global:set_lock(Lock, [node()], 0),
+    try
+        Owner ! {locked, self()},
+        receive
+            release -> ok;
+            {'DOWN', Ref, process, Owner, _} -> ok
+        end
+    after
+        global:del_lock(Lock, [node()])
+    end.
 
 %% @doc Delete schema copy
 del_schema_copy(Node) ->
@@ -250,13 +291,42 @@ join_admission(Node) ->
 
 guarded_join(Node, Prepare, Joined) ->
     guarded(node(), [Node], fun() ->
-        case join_admission(Node) of
-            ok -> prepare_and_join(Node, Prepare, Joined);
-            {badrpc, nodedown} -> {error, {node_down, Node}};
-            {badrpc, Reason} -> {error, Reason};
-            Error -> Error
-        end
+        with_join_lock(node(), {outgoing, self()}, fun() ->
+            with_join_lock(Node, incoming, fun() -> admit_join(Node, Prepare, Joined) end)
+        end)
     end).
+
+%% Each endpoint arbitrates its own role. Incoming joins share a requester
+%% but global monitors and releases each holder separately.
+with_join_lock(Node, Role, Action) ->
+    Lock = {{ekka_join, Node}, Role},
+    case lock_server(Node) of
+        Pid when is_pid(Pid) ->
+            %% global ignores unreachable nodes. Recheck the server under the lock.
+            Run = fun() ->
+                case lock_server(Node) of
+                    Pid -> Action();
+                    _ -> {error, cluster_lock_unavailable}
+                end
+            end,
+            case global:trans(Lock, Run, [Node], 0) of
+                aborted -> {error, {join_busy, Node}};
+                Result -> Result
+            end;
+        {badrpc, nodedown} -> {error, {node_down, Node}};
+        _ -> {error, cluster_lock_unavailable}
+    end.
+
+lock_server(Node) when Node =:= node() -> whereis(global_name_server);
+lock_server(Node) -> rpc:call(Node, erlang, whereis, [global_name_server], 5000).
+
+admit_join(Node, Prepare, Joined) ->
+    case join_admission(Node) of
+        ok -> prepare_and_join(Node, Prepare, Joined);
+        {badrpc, nodedown} -> {error, {node_down, Node}};
+        {badrpc, Reason} -> {error, Reason};
+        Error -> Error
+    end.
 
 prepare_and_join(Node, Prepare, Joined) ->
     case Prepare() of

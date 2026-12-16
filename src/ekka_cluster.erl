@@ -32,6 +32,7 @@
 
 %% Cluster API
 -export([ join/1
+        , join/2
         , leave/0
         , force_leave/2
         , force_leave/1
@@ -63,20 +64,14 @@ status(Node) -> ekka_mnesia:cluster_status(Node).
 
 %% @doc Join the cluster
 -spec(join(node()) -> ok | ignore | {error, term()}).
-join(Node) when Node =:= node() ->
+join(Node) -> join(Node, manual).
+
+-spec join(node(), manual | auto | {auto, fun(() -> boolean())}) -> ok | ignore | {error, term()}.
+join(Node, _) when Node =:= node() ->
     ignore;
-join(Node) when is_atom(Node) ->
-    with_join_target(Node, fun() ->
-        ekka_mnesia:join_and_reboot(Node, fun() -> prepare_join(Node) end,
-            fun() -> reboot(fun ekka:start_for_application/0) end)
-    end).
-
-%% Runs inside the membership guard, before prepare/1 stops the local application: the
-%% target can go down while the join waits for a concurrent membership change.
-prepare_join(Node) ->
-    with_join_target(Node, fun() -> prepare(join) end).
-
-with_join_target(Node, Action) ->
+join(Node, auto) ->
+    join(Node, {auto, fun() -> true end});
+join(Node, Mode) when is_atom(Node) ->
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
             case duplicate_join(Node) of
@@ -85,10 +80,38 @@ with_join_target(Node, Action) ->
                 Result -> Result
             end;
         false ->
-            case ekka_node:is_running(Node, ekka, ?JOIN_TARGET_TIMEOUT) of
-                true -> Action();
-                false -> {error, {node_down, Node}}
+            with_running_target(Node, fun() ->
+                ekka_mnesia:join_and_reboot(Node, fun() -> prepare_join(Node, Mode) end,
+                    fun() -> reboot(fun ekka:start_for_application/0) end)
+            end)
+    end.
+
+%% Both local membership and the preferred target can change while entering the guard.
+prepare_join(Node, Mode) ->
+    case validate_join(Node, Mode) of
+        ok -> with_running_target(Node, fun() -> prepare(join) end);
+        Result -> Result
+    end.
+
+validate_join(Node, manual) ->
+    case ekka_mnesia:is_node_in_cluster(Node) of
+        true -> duplicate_join(Node);
+        false -> ok
+    end;
+validate_join(_, {auto, StillPreferred}) ->
+    case ekka_mnesia:is_node_in_cluster() of
+        true -> ignore;
+        false ->
+            case StillPreferred() of
+                true -> ok;
+                false -> {error, cluster_view_changed}
             end
+    end.
+
+with_running_target(Node, Action) ->
+    case ekka_node:is_running(Node, ekka, ?JOIN_TARGET_TIMEOUT) of
+        true -> Action();
+        false -> {error, {node_down, Node}}
     end.
 
 duplicate_join(Node) ->

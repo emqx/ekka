@@ -139,6 +139,7 @@ t_autocluster_via_dns(_Config) ->
     N1 = ekka_ct:start_slave(ekka, n1),
     try
         ok = ekka_ct:wait_running(N1),
+        ok = mock_dns(N1),
         ok = set_app_env(N1, {dns, ?DNS_OPTIONS}),
         rpc:call(N1, ekka, autocluster, []),
         ok = wait_for_node(N1),
@@ -153,6 +154,7 @@ t_autocluster_via_dns_laggy(_Config) ->
       #{timetrap => 15000},
       try
           ok = ekka_ct:wait_running(N1),
+          ok = mock_dns(N1),
           ok = set_app_env(N1, {dns, [{name, "thishostnameshouldnotexist"},
                                       {app, "ct"}
                                      ]}),
@@ -169,6 +171,58 @@ t_autocluster_via_dns_laggy(_Config) ->
 
 %%--------------------------------------------------------------------
 %% Autocluster via 'etcd' strategy
+
+t_registration_failure_retries(_Config) ->
+    ok = meck:new(ekka_cluster_etcd, [passthrough]),
+    ok = meck:expect(ekka_cluster_etcd, discover, fun(_) -> {ok, [node()]} end),
+    ok = meck:expect(ekka_cluster_etcd, register, fun(_) -> {error, timeout} end),
+    ?assertEqual(error, ekka_autocluster:discover_and_join(ekka_cluster_etcd, ?ETCD_OPTIONS)),
+    ?assert(meck:called(ekka_cluster_etcd, register, [?ETCD_OPTIONS])).
+
+t_first_etcd_member_registers(_Config) ->
+    ok = application:set_env(ekka, test_etcd_nodes, []),
+    {ok, _} = start_etcd_server(2379),
+    N = ekka_ct:start_slave(ekka, first_etcd),
+    try
+        ?assertEqual(undefined, rpc:call(N, erlang, whereis, [ekka_node_ttl])),
+        ?assertEqual(error, rpc:call(N, ekka_autocluster, discover_and_join,
+                                    [ekka_cluster_etcd, ?ETCD_OPTIONS])),
+        ?assert(is_pid(rpc:call(N, erlang, whereis, [ekka_node_ttl]))),
+        assert_cluster_nodes_equal([N], N)
+    after
+        ekka_ct:stop_slave(N),
+        stop_etcd_server(2379),
+        application:unset_env(ekka, test_etcd_nodes)
+    end.
+
+t_etcd_retries_after_discovering_only_self(_Config) ->
+    ok = snabbkaffe:start_trace(),
+    {ok, _} = start_etcd_server(2379),
+    Older = ekka_ct:start_slave(ekka, older),
+    Joiner = ekka_ct:start_slave(ekka, joiner),
+    try
+        ok = set_app_env(Joiner, {etcd, ?ETCD_OPTIONS}),
+        ok = application:set_env(ekka, test_etcd_nodes, [atom_to_list(Joiner)]),
+        {ok, {ok, #{?snk_meta := #{pid := Worker}}}} = ?wait_async_action(
+            rpc:call(Joiner, ekka, autocluster, []),
+            #{?snk_kind := ekka_maybe_run_app_again, ?snk_meta := #{node := Joiner},
+              node_in_cluster := false, no_nodes_outside := true}, 5000),
+        assert_cluster_nodes_equal([Joiner], Joiner),
+        Ref = monitor(process, Worker),
+        Nodes = [Older, Joiner],
+        ok = application:set_env(ekka, test_etcd_nodes, [atom_to_list(N) || N <- Nodes]),
+        receive
+            {'DOWN', Ref, process, Worker, Reason} -> ?assertEqual(normal, Reason)
+        after 15000 -> error(autocluster_timeout)
+        end,
+        assert_cluster_nodes_equal(Nodes, Joiner),
+        assert_cluster_nodes_equal(Nodes, Older)
+    after
+        ekka_ct:stop_slave(Joiner),
+        ekka_ct:stop_slave(Older),
+        stop_etcd_server(2379),
+        application:unset_env(ekka, test_etcd_nodes)
+    end.
 
 t_autocluster_via_etcd(_Config) ->
     {ok, _} = start_etcd_server(2379),
@@ -217,9 +271,7 @@ t_autocluster_retry_when_missing_nodes(Config) ->
               ok = ekka_ct:wait_running(Node)
       end,
       Nodes),
-    %% The fake etcd server acknowledges both lock requests. Form the peer
-    %% cluster first so neither node tries to join a peer that is also stopping.
-    ok = rpc:call(N2, ekka, join, [N1]),
+    %% The fake etcd server grants both locks. Let the peers elect their own target.
     rpc:call(N1, ekka, autocluster, []),
     rpc:call(N2, ekka, autocluster, []),
     ekka:autocluster(),
@@ -231,15 +283,14 @@ t_autocluster_retry_when_missing_nodes(Config) ->
     assert_cluster_nodes_equal([N1, N2], N1),
     assert_cluster_nodes_equal([N1, N2], N2),
     assert_cluster_nodes_equal([ThisNode], ThisNode),
-    %% Let the isolated node discover and join the peers before restoring
-    %% discovery on the peers. The fake etcd server does not serialize joins.
+    %% Restoring discovery on the peers must not make either of them leave.
     ct:pal("testing cluster without failure"),
-    ok = meck:unload(ekka_node),
+    ok = rpc:call(N1, meck, unload, [ekka_cluster_etcd]),
+    ok = rpc:call(N2, meck, unload, [ekka_cluster_etcd]),
+    ok = meck:unload(ekka_cluster_etcd),
     ok = wait_for_node(N1),
     AllNodes = [ThisNode, N1, N2],
     assert_cluster_nodes_equal(AllNodes, ThisNode),
-    ok = rpc:call(N1, meck, unload, [ekka_node]),
-    ok = rpc:call(N2, meck, unload, [ekka_node]),
     assert_cluster_nodes_equal(AllNodes, N1),
     assert_cluster_nodes_equal(AllNodes, N2),
     ok.
@@ -281,6 +332,15 @@ t_autocluster_mcast_lock_failure(_Config) ->
 %%--------------------------------------------------------------------
 %% Helper functions
 %%--------------------------------------------------------------------
+
+%% inet_res:lookup/3 queries DNS directly, even for localhost.
+mock_dns(Node) ->
+    ok = rpc:call(Node, meck, new, [inet_res, [no_link, unstick, passthrough]]),
+    rpc:call(Node, meck, expect, [inet_res, lookup, fun
+        ("localhost", in, a) -> [{127,0,0,1}];
+        ("thishostnameshouldnotexist", in, a) -> [];
+        (Name, Class, Type) -> meck:passthrough([Name, Class, Type])
+    end]).
 
 set_app_env(Node, Discovery) ->
     Config = [{ekka, [{cluster_name, ekka},
@@ -342,23 +402,14 @@ setup_cover(Node) ->
     ok.
 
 mock_autocluster_failure(Nodes) ->
-    ThisNode = node(),
-    lists:foreach(
-      fun(Node) ->
-              ok = rpc:call(Node, meck, new,
-                            [ekka_node, [no_link, passthrough, no_history, non_strict]]),
-              ok = rpc:call(Node, meck, expect,
-                            [ekka_node, is_aliving,
-                             fun(N) ->
-                                     N =/= ThisNode
-                             end])
-      end,
-      Nodes),
-    ok = meck:new(ekka_node, [no_link, passthrough, no_history, non_strict]),
-    ok = meck:expect(ekka_node, is_aliving,
-                     fun(N) ->
-                             N =:= ThisNode
-                     end),
+    %% The controller stays connected to both peers throughout the test.
+    %% Model the unreachable seed with an actual offline address.
+    [begin
+        Visible = case N =:= node() of true -> [N]; false -> Nodes end,
+        ok = rpc:call(N, meck, new, [ekka_cluster_etcd, [no_link, passthrough]]),
+        ok = rpc:call(N, meck, expect, [ekka_cluster_etcd, discover,
+            fun(_) -> {ok, ['offline@127.0.0.1' | Visible]} end])
+    end || N <- [node() | Nodes]],
     ok.
 
 assert_cluster_nodes_equal(ExpectedNodes0, Node) ->
