@@ -36,6 +36,10 @@
 
 -define(SERVER, ?MODULE).
 
+-ifdef(TEST).
+-export([discover_and_join/2]).
+-endif.
+
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(AutoCluster): " ++ Format, Args)).
 
@@ -173,27 +177,20 @@ strategy_module(Strategy) ->
 discover_and_join(Mod, Options) ->
     ?tp(ekka_autocluster_discover_and_join, #{mod => Mod}),
     try ekka_cluster_strategy:discover(Mod, Options) of
-        {ok, []} ->
-            ?LOG(info, "Discovery result is empty", []),
-            error;
         {ok, Nodes} ->
-            {AliveNodes, DeadNodes} = lists:partition(
-                                        fun ekka_node:is_aliving/1,
-                                        Nodes),
+            {AliveNodes, DeadNodes} = lists:partition(fun ekka_node:is_aliving/1, lists:usort(Nodes)),
             Res = maybe_join(AliveNodes),
             ?LOG(debug, "join result: ~p", [Res]),
-            log_error("Register", ekka_cluster_strategy:register(Mod, Options)),
-            case DeadNodes of
-                [] ->
-                    ?LOG(info, "no discovered nodes outside cluster", []),
-                    case Res of
-                        {error, _} -> error;
-                        ok         -> ok;
-                        ignore     -> ignore
-                    end;
-                [_ | _] ->
+            %% The first etcd member must register even when discovery returned no nodes.
+            Registered = ekka_cluster_strategy:register(Mod, Options),
+            log_error("Register", Registered),
+            case {DeadNodes, Registered, Res} of
+                {[_ | _], _, _} ->
                     ?LOG(warning, "discovered nodes outside cluster: ~p", [DeadNodes]),
-                    error
+                    error;
+                {[], {error, _}, _} -> error;
+                {[], _, {error, _}} -> error;
+                {[], _, _} -> Res
             end;
         {error, Reason} ->
             ?LOG(error, "Discovery error: ~p", [Reason]),
@@ -205,22 +202,40 @@ discover_and_join(Mod, Options) ->
     end.
 
 -spec maybe_join([node()]) -> ignore | ok | {error, _}.
-maybe_join(Nodes0) ->
-    Nodes = lists:usort(Nodes0),
-    KnownNodes = lists:usort(ekka_mnesia:cluster_nodes(all)),
-    case Nodes =:= KnownNodes of
-        true  ->
-            ?LOG(info, "all discovered nodes already in cluster; ignoring", []),
-            ignore;
-        false ->
-            join_with(find_oldest_node(Nodes -- [node()]))
+maybe_join([]) ->
+    {error, no_member};
+maybe_join([Self]) when Self =:= node() ->
+    ignore;
+maybe_join(Nodes) ->
+    case ekka_mnesia:is_node_in_cluster() of
+        true -> ignore;
+        false -> join_with(select_target(Nodes))
     end.
 
 join_with(false) ->
     {error, no_member};
+join_with(Self) when Self =:= node() ->
+    %% Keep discovering while other candidates are still singletons.
+    ok;
 join_with(Node) ->
     ?LOG(info, "joining with ~p", [Node]),
-    ekka_cluster:join(Node).
+    ekka_cluster:join(Node, auto).
+
+%% Keep self in the election only if the strategy returned it. A configured
+%% external seed must remain eligible even when the local node started first.
+select_target([Node]) ->
+    Node;
+select_target(Nodes) ->
+    case rpc:multicall(Nodes, ekka_mnesia, is_node_in_cluster, [], 5000) of
+        {Replies, []} ->
+            case [N || {N, true} <- lists:zip(Nodes, Replies)] of
+                [] -> find_oldest_node(Nodes);
+                Clustered -> find_oldest_node(Clustered)
+            end;
+        {_, BadNodes} ->
+            ?LOG(warning, "Cannot determine cluster membership on ~p", [BadNodes]),
+            false
+    end.
 
 find_oldest_node([Node]) ->
     Node;
@@ -234,7 +249,7 @@ find_oldest_node(Nodes) ->
                     (ekka_membership:oldest(Members))#member.node
             end;
         {ResL, BadNodes} ->
-            ?LOG(error, "Bad nodes found: ~p, ResL: ", [BadNodes, ResL]), false
+            ?LOG(error, "Bad nodes found: ~p, ResL: ~p", [BadNodes, ResL]), false
    end.
 
 log_error(Format, {error, Reason}) ->

@@ -1,0 +1,217 @@
+-module(ekka_join_SUITE).
+
+-compile(export_all).
+-compile(nowarn_export_all).
+
+-include_lib("eunit/include/eunit.hrl").
+
+-copy_mnesia({pause_copy, []}).
+
+suite() -> [{timetrap, {seconds, 60}}].
+all() -> ekka_ct:all(?MODULE).
+
+init_per_testcase(_, Config) ->
+    Nodes = [ekka_ct:start_slave(ekka, Name) || Name <- [join_a, join_b, join_c, join_d]],
+    [ok = ekka_ct:wait_running(N) || N <- Nodes],
+    [{nodes, Nodes} | Config].
+
+end_per_testcase(_, Config) ->
+    [catch ekka_ct:stop_slave(N) || N <- proplists:get_value(nodes, Config)],
+    ok.
+
+t_election(Config) ->
+    [A, B, C, D] = proplists:get_value(nodes, Config),
+    ?assertEqual(error, discover(A, [])),
+    ?assertEqual(ignore, discover(A, [A])),
+    ?assertEqual(ignore, discover(A, [A, A])),
+    ?assertEqual(ok, discover(A, [B, A, B])),
+    assert_view(A, [A]),
+    %% B and C found each other before seeing the older singleton A.
+    ?assertEqual(ok, discover(C, [C, B])),
+    assert_view(C, [B, C]),
+    ?assertEqual(ignore, discover(B, [A, B, C, D])),
+    assert_view(B, [B, C]),
+    ?assertEqual(ok, discover(A, [A, B, C, D])),
+    [assert_view(N, [A, B, C]) || N <- [A, B, C]],
+    assert_view(D, [D]).
+
+t_external_seed(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, discover(A, [B])),
+    assert_view(A, [A, B]),
+    ok = ekka_ct:stop_slave(B),
+    ?assertEqual(ignore, discover(A, [C])),
+    assert_view(A, [A, B]),
+    assert_view(C, [C]).
+
+t_stale_discovery(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    Parent = self(),
+    Guard = fun(_, [Target], Action) ->
+        Parent ! {selected, self(), Target},
+        receive continue -> Action() after 10000 -> error(timeout) end
+    end,
+    ok = rpc:call(B, ekka, callback, [membership_guard, Guard]),
+    Pending = rpc:async_call(B, ekka_cluster, join, [A, auto]),
+    Pid = receive {selected, P, A} -> P after 5000 -> error(not_selected) end,
+    assert_free(A),
+    assert_free(B),
+    ok = rpc:call(C, ekka, join, [B]),
+    Pid ! continue,
+    ?assertEqual({value, ignore}, rpc:nb_yield(Pending, 5000)),
+    assert_view(A, [A]),
+    [assert_view(N, [B, C]) || N <- [B, C]].
+
+t_retry_busy_target(Config) ->
+    [A, B, _, _] = proplists:get_value(nodes, Config),
+    Parent = self(),
+    Guard = fun(_, _, Action) ->
+        Result = Action(),
+        Parent ! {attempt, self(), Result},
+        Result
+    end,
+    ok = rpc:call(B, ekka, callback, [membership_guard, Guard]),
+    ok = rpc:call(B, application, set_env, [ekka, cluster_discovery, {static, [{seeds, [A]}]}]),
+    Lock = {{ekka_join, A}, {outgoing, self()}},
+    true = global:set_lock(Lock, [A], 0),
+    Worker = try
+        ok = rpc:call(B, ekka, autocluster, []),
+        Pid = receive {attempt, P, {error, {join_busy, A}}} -> P after 5000 -> error(not_busy) end,
+        assert_free(B),
+        assert_view(B, [B]),
+        ?assert(ekka:is_running(B, ekka)),
+        Pid
+    after
+        global:del_lock(Lock, [A])
+    end,
+    Ref = monitor(process, Worker),
+    receive {'DOWN', Ref, process, Worker, normal} -> ok after 15000 -> error(no_retry) end,
+    [assert_view(N, [A, B]) || N <- [A, B]].
+
+t_shared_target(Config) ->
+    [A, B, C, D] = proplists:get_value(nodes, Config),
+    [install_guard(N) || N <- [A, B, C, D]],
+    First = start_copy(C, B),
+    Second = start_copy(D, B),
+    assert_busy(B, A, B),
+    finish_copy(First),
+    assert_busy(B, A, B),
+    finish_copy(Second),
+    assert_free(B),
+    ?assertEqual(ignore, rpc:call(B, ekka_cluster, join, [A, auto])),
+    [assert_view(N, [B, C, D]) || N <- [B, C, D]],
+    assert_view(A, [A]).
+
+t_outgoing_blocks_incoming(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    install_guard(B),
+    install_guard(C),
+    Parent = self(),
+    Prepare = fun(join) ->
+        Parent ! {prepared, self()},
+        receive continue -> application:stop(ekka) after 10000 -> error(timeout) end
+    end,
+    Reboot = fun() ->
+        assert_free(A),
+        assert_free(B),
+        ?assertEqual(free, global:trans({{route_cleanup, B}, make_ref()}, fun() -> free end, [B], 0)),
+        ekka:start_for_application()
+    end,
+    ok = rpc:call(B, ekka, callback, [prepare, Prepare]),
+    ok = rpc:call(B, ekka, callback, [reboot, Reboot]),
+    Pending = rpc:async_call(B, ekka, join, [A]),
+    Pid = receive {prepared, P} -> P after 5000 -> error(not_prepared) end,
+    assert_busy(C, B, B),
+    assert_busy(A, B, A),
+    assert_free(C),
+    assert_view(C, [C]),
+    Pid ! continue,
+    ?assertEqual({value, ok}, rpc:nb_yield(Pending, 10000)),
+    assert_free(A),
+    assert_view(B, [A, B]).
+
+t_guard_order(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    install_guard(B),
+    Lock = {{route_cleanup, B}, self()},
+    true = global:set_lock(Lock, [B], 0),
+    try
+        ?assertEqual({error, {route_cleanup_busy, B}}, rpc:call(B, ekka, join, [A], 3000)),
+        assert_free(B),
+        assert_free(A),
+        ok = rpc:call(C, ekka, join, [B]),
+        assert_view(B, [B, C])
+    after
+        global:del_lock(Lock, [B])
+    end.
+
+t_release_on_failure(Config) ->
+    [A, B, C, _] = proplists:get_value(nodes, Config),
+    ?assertError(failed_prepare, ekka_mnesia:join_cluster(B, fun() -> error(failed_prepare) end)),
+    assert_free(node()),
+    assert_free(B),
+    Parent = self(),
+    Holder = spawn(A, fun() ->
+        ekka_mnesia:join_cluster(B, fun() ->
+            Parent ! {locked, self()},
+            receive stop -> ignore end
+        end)
+    end),
+    receive {locked, Holder} -> ok after 5000 -> error(not_locked) end,
+    assert_busy(B, A, B),
+    assert_busy(A, C, A),
+    assert_free(C),
+    exit(Holder, kill),
+    [wait_free(N, 100) || N <- [A, B]].
+
+discover(Node, Seeds) ->
+    rpc:call(Node, ekka_autocluster, discover_and_join, [ekka_cluster_static, [{seeds, Seeds}]]).
+
+assert_view(Node, Expected) ->
+    ?assertEqual(lists:sort(Expected), lists:sort(rpc:call(Node, ekka_mnesia, cluster_nodes, [all]))).
+
+install_guard(Node) ->
+    Guard = fun(From, Targets, Action) ->
+        Lock = {{route_cleanup, From}, self()},
+        case global:trans(Lock, Action, [From | Targets], 0) of
+            aborted -> {error, {route_cleanup_busy, From}};
+            Result -> Result
+        end
+    end,
+    ok = rpc:call(Node, ekka, callback, [membership_guard, Guard]).
+
+assert_busy(From, Target, Busy) ->
+    ?assertEqual({error, {join_busy, Busy}}, rpc:call(From, ekka, join, [Target], 3000)),
+    ?assert(ekka:is_running(From, ekka)).
+
+assert_free(Node) ->
+    ?assertEqual(free, probe(Node)).
+
+probe(Node) ->
+    global:trans({{ekka_join, Node}, make_ref()}, fun() -> free end, [Node], 0).
+
+wait_free(Node, 0) -> assert_free(Node);
+wait_free(Node, N) ->
+    case probe(Node) of
+        free -> ok;
+        aborted -> timer:sleep(10), wait_free(Node, N - 1)
+    end.
+
+%% Pause inside copy_tables, after the schema is visible to the next joiner.
+start_copy(From, Target) ->
+    App = {application, copy_barrier, [{vsn, "1"}, {modules, [?MODULE]}, {env, [{test, self()}]}]},
+    ok = rpc:call(From, application, load, [App]),
+    Ref = rpc:async_call(From, ekka, join, [Target]),
+    receive
+        {copying, Pid} when node(Pid) =:= From -> {Pid, Ref}
+    after 5000 -> error({not_copying, From, rpc:nb_yield(Ref, 0)})
+    end.
+
+pause_copy() ->
+    {ok, Parent} = application:get_env(copy_barrier, test),
+    Parent ! {copying, self()},
+    receive continue -> ok after 15000 -> error(copy_timeout) end.
+
+finish_copy({Pid, Ref}) ->
+    Pid ! continue,
+    ?assertEqual({value, ok}, rpc:nb_yield(Ref, 10000)).

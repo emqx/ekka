@@ -239,13 +239,42 @@ join_admission(Node) ->
 
 guarded_join(Node, Prepare, Joined) ->
     guarded(node(), [Node], fun() ->
-        case join_admission(Node) of
-            ok -> prepare_and_join(Node, Prepare, Joined);
-            {badrpc, nodedown} -> {error, {node_down, Node}};
-            {badrpc, Reason} -> {error, Reason};
-            Error -> Error
-        end
+        with_join_lock(node(), {outgoing, self()}, fun() ->
+            with_join_lock(Node, incoming, fun() -> admit_join(Node, Prepare, Joined) end)
+        end)
     end).
+
+%% Each endpoint arbitrates its own role. Incoming joins share a requester
+%% but global monitors and releases each holder separately.
+with_join_lock(Node, Role, Action) ->
+    Lock = {{ekka_join, Node}, Role},
+    case lock_server(Node) of
+        Pid when is_pid(Pid) ->
+            %% global ignores unreachable nodes. Recheck the server under the lock.
+            Run = fun() ->
+                case lock_server(Node) of
+                    Pid -> Action();
+                    _ -> {error, cluster_lock_unavailable}
+                end
+            end,
+            case global:trans(Lock, Run, [Node], 0) of
+                aborted -> {error, {join_busy, Node}};
+                Result -> Result
+            end;
+        {badrpc, nodedown} -> {error, {node_down, Node}};
+        _ -> {error, cluster_lock_unavailable}
+    end.
+
+lock_server(Node) when Node =:= node() -> whereis(global_name_server);
+lock_server(Node) -> rpc:call(Node, erlang, whereis, [global_name_server], 5000).
+
+admit_join(Node, Prepare, Joined) ->
+    case join_admission(Node) of
+        ok -> prepare_and_join(Node, Prepare, Joined);
+        {badrpc, nodedown} -> {error, {node_down, Node}};
+        {badrpc, Reason} -> {error, Reason};
+        Error -> Error
+    end.
 
 prepare_and_join(Node, Prepare, Joined) ->
     case Prepare() of
