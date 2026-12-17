@@ -99,6 +99,28 @@ t_handle_unexpected(_) ->
 %% Partition confirmation retries
 %%--------------------------------------------------------------------
 
+t_confirm_before_merge_requires_conflicting_split(_Config) ->
+    Peer = 'peer@127.0.0.1',
+    Other = 'other@127.0.0.1',
+    Joiner = 'joiner@127.0.0.1',
+    ok = meck:new(ekka_mnesia, [passthrough]),
+    try
+        ok = meck:expect(ekka_mnesia, cluster_view, fun() -> {[node()], [Other, Peer]} end),
+        inject_partition(Peer),
+        Members = lists:sort([node(), Other, Peer, Joiner]),
+        %% The joiner alone differs, the split is one-sided, or only Other disagrees.
+        ok = ekka_node_monitor:confirm_before_merge(Joiner, [Peer], Members),
+        ok = ekka_node_monitor:confirm_before_merge(Joiner, [node()], [node()]),
+        ok = ekka_node_monitor:confirm_before_merge(Joiner, [Other], lists:delete(Peer, Members)),
+        [Peer] = ekka_node_monitor:partitions(),
+        receive {autoheal_msg, _} -> ct:fail(unexpected_report) after 0 -> ok end,
+        ok = ekka_node_monitor:confirm_before_merge(Joiner, [Peer], lists:delete(Other, Members)),
+        receive {autoheal_msg, {report_partition, _, _}} -> ok after 1000 -> ct:fail(no_report) end
+    after
+        ekka_node_monitor ! {mnesia_system_event, {mnesia_up, Peer}},
+        ok = meck:unload(ekka_mnesia)
+    end.
+
 t_confirm_retries_until_leader_ekka_available(_Config) ->
     DownLeader = 'fake-leader@127.0.0.1',
     ok = set_mocks(#{leader => DownLeader}),
