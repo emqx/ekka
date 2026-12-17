@@ -774,6 +774,73 @@ t_autoheal_fullsplit(_Config) ->
         snabbkaffe:stop()
     end.
 
+t_join_before_partition_confirmation(_Config) ->
+    join_during_split(conflicting).
+
+t_join_with_matching_schemas(_Config) ->
+    join_during_split(matching).
+
+join_during_split(Schemas) ->
+    [A, B, D, X] = Nodes = [start_slave_node(N) || N <- [merge_a, merge_b, merge_d, merge_x]],
+    try
+        ok = erpc:call(D, ekka, join, [A]),
+        case Schemas of
+            matching -> ok = erpc:call(B, ekka, join, [D]);
+            conflicting -> ok
+        end,
+        ok = wait_until(fun() -> leader_agrees([A, D], A) end, 100),
+        %% Only the conflicting case adds B to one side during the split.
+        %% Keep the regular confirmation timer disarmed until X joins.
+        [ok = erpc:call(N, application, set_env, [ekka, cluster_autoheal, false]) || N <- [A, B, D]],
+        ok = erpc:call(A, fun() ->
+            lists:foreach(fun(N) ->
+                erlang:set_cookie(N, isolated),
+                erlang:disconnect_node(N)
+            end, [B, D])
+        end),
+        ok = wait_until(fun() -> erpc:call(A, ekka_mnesia, running_nodes, []) =:= [A] end, 100),
+        case Schemas of
+            conflicting -> ok = erpc:call(B, ekka, join, [D]);
+            matching -> ok
+        end,
+        ok = erpc:call(A, fun() ->
+            lists:foreach(fun(N) ->
+                erlang:set_cookie(N, erlang:get_cookie()),
+                pong = net_adm:ping(N)
+            end, [B, D])
+        end),
+        ok = wait_until(fun() ->
+            lists:member(D, erpc:call(A, ekka_node_monitor, partitions, [])) andalso
+            erpc:call(D, ekka_node_monitor, partitions, []) =:= [A] andalso
+            leader_agrees([A, D], A) andalso
+            lists:all(fun(N) -> erpc:call(N, ekka_membership, is_converged, []) end, [A, D])
+        end, 100),
+        ExpectedDown = case Schemas of matching -> [B, D]; conflicting -> [D] end,
+        ?assertEqual({[A], ExpectedDown}, erpc:call(A, ekka_mnesia, cluster_view, [])),
+        ?assertEqual({[B, D], [A]}, erpc:call(D, ekka_mnesia, cluster_view, [])),
+        [OldA, OldB, OldD] = Old = monitors([A, B, D]),
+        ?assert(lists:all(fun is_pid/1, Old)),
+        [ok = erpc:call(N, application, set_env, [ekka, cluster_autoheal, 2000]) || N <- [A, B, D]],
+        ok = erpc:call(X, ekka, join, [D]),
+        ok = wait_until(fun() -> joined(Nodes) end, 100),
+        case Schemas of
+            conflicting ->
+                ok = wait_until(fun() ->
+                    [NewA, NewD] = monitors([A, D]),
+                    is_pid(NewA) andalso NewA =/= OldA andalso
+                    is_pid(NewD) andalso NewD =/= OldD andalso joined(Nodes)
+                end, 200),
+                ?assertEqual([OldB], monitors([B]));
+            matching ->
+                timer:sleep(6000),
+                ?assertEqual(Old, monitors([A, B, D])),
+                ?assert(joined(Nodes))
+        end
+    after
+        lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
+        snabbkaffe:stop()
+    end.
+
 %%--------------------------------------------------------------------
 %% A partition report must survive the leader's Ekka being temporarily down:
 %% the reporter keeps re-confirming and addresses the leader elected by then.
@@ -1527,7 +1594,7 @@ t_autoheal_retries_rejected_heal(_Config) ->
         %% No second partition event is created: the retry must come from the rejected heal.
         ?assertEqual(ok, wait_until(fun() -> joined(Nodes) end, 400)),
         %% One rejected admission, one successful admission and the application start.
-        ?assert(lists:max([guard_calls(N) || N <- Nodes]) >= 3)
+        ok = wait_until(fun() -> lists:sort([guard_calls(N) || N <- Nodes]) =:= [0, 3] end, 100)
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         snabbkaffe:stop()

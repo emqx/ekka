@@ -8,7 +8,9 @@
 
 -define(BASE, "0.8.1.18").
 
-all() -> [t_heal_with_old_coordinator, t_forward_after_last_upgrade, t_handoff_after_last_upgrade].
+all() ->
+    [t_join_old_target, t_heal_with_old_coordinator,
+     t_forward_after_last_upgrade, t_handoff_after_last_upgrade].
 
 init_per_suite(Config) ->
     Priv = proplists:get_value(priv_dir, Config),
@@ -87,6 +89,18 @@ upgrade(N, Config) ->
 
 end_per_testcase(_, Config) ->
     lists:foreach(fun ekka_ct:stop_slave/1, proplists:get_value(nodes, Config)).
+
+t_join_old_target(Config) ->
+    [C | _] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(false, rpc:call(C, erlang, function_exported, [ekka_node_monitor, before_join, 1])),
+    X = ekka_ct:start_slave(ekka, ru_join),
+    try
+        ok = ekka_ct:wait_running(X),
+        ?assertEqual(ok, rpc:call(X, ekka, join, [C])),
+        ?assert(ekka_autoheal_SUITE:joined([X | Nodes]))
+    after
+        ekka_ct:stop_slave(X)
+    end.
 
 t_heal_with_old_coordinator(Config) ->
     [C, A, B] = proplists:get_value(nodes, Config),

@@ -51,6 +51,37 @@ t_external_seed(Config) ->
     assert_view(A, [A, B]),
     assert_view(C, [C]).
 
+t_join_skips_stopped_mnesia(Config) ->
+    [A, B, D, X] = proplists:get_value(nodes, Config),
+    [ok = erpc:call(N, ekka, join, [D]) || N <- [A, B]],
+    [begin
+        ok = erpc:call(N, ekka, stop, []),
+        ok = erpc:call(N, ekka_mnesia, ensure_stopped, [])
+    end || N <- [A, B]],
+    ok = ekka_autoheal_SUITE:wait_until(fun() ->
+        erpc:call(D, ekka_mnesia, cluster_view, []) =:= {[D], [A, B]}
+    end, 100),
+    true = erpc:call(A, erlang, disconnect_node, [B]),
+    %% Querying running_db_nodes on a stopped replica can reconnect it to its peers.
+    ok = erpc:call(D, ekka_node_monitor, before_join, [X]),
+    ?assertNot(lists:member(B, erpc:call(A, erlang, nodes, []))).
+
+t_join_confirmation_timeout(Config) ->
+    [A, B, _, _] = proplists:get_value(nodes, Config),
+    Parent = self(),
+    mock(A, ekka_node_monitor, before_join, fun(Joiner) ->
+        Parent ! {checking, Joiner, self()},
+        receive continue -> ok after 10000 -> error(timeout) end
+    end),
+    Pending = rpc:async_call(B, ekka, join, [A]),
+    Worker = receive {checking, B, Pid} -> Pid after 5000 -> error(no_check) end,
+    try
+        ?assertEqual({value, ok}, rpc:nb_yield(Pending, 5000)),
+        [assert_view(N, [A, B]) || N <- [A, B]]
+    after
+        Worker ! continue
+    end.
+
 t_stale_discovery(Config) ->
     [A, B, C, _] = proplists:get_value(nodes, Config),
     {Pid, Pending} = pause_join(B, A, ekka_cluster, join, [A, auto]),

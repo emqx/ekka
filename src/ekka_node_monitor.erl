@@ -28,8 +28,10 @@
 %% Internal Exports
 -export([cast/2, run_after/2]).
 
-%% RPC entry points used by peers that support acknowledged delivery.
--export([ report_partition/2
+%% RPC entry points
+-export([ before_join/1
+        , confirm_before_merge/3
+        , report_partition/2
         , dispatch_heal/3
         , continue_heal/4
         ]).
@@ -87,6 +89,44 @@ cast(Node, Msg) ->
 %% @private
 run_after(Delay, Msg) ->
     erlang:send_after(Delay, ?SERVER, Msg).
+
+%% @private
+before_join(Joiner) ->
+    {Running, Stopped} = join_view(),
+    Connected = nodes(),
+    Peers = [N || N <- Stopped, N =/= Joiner, lists:member(N, Connected)],
+    case Peers of
+        [] -> ok;
+        _ ->
+            Members = ordsets:union(Running, Stopped),
+            _ = rpc:multicall(Peers, ?MODULE, confirm_before_merge,
+                              [Joiner, Running, Members], 1000),
+            ok
+    end.
+
+%% @private
+%% A rejoining node may already be in one schema. Only compare the other members.
+confirm_before_merge(Joiner, TargetRunning, TargetMembers) ->
+    {Running, Stopped} = join_view(),
+    Members = ordsets:union(Running, Stopped),
+    Peers = ordsets:intersection(TargetRunning, Stopped),
+    case Peers =/= [] andalso
+         lists:delete(Joiner, Members) =/= lists:delete(Joiner, TargetMembers) of
+        true ->
+            erlang:send({?SERVER, node()}, {confirm_partition, Peers}, [noconnect]),
+            lists:foreach(fun(N) ->
+                erlang:send({?SERVER, N}, {confirm_partition, [node()]}, [noconnect])
+            end, Peers);
+        false ->
+            ok
+    end.
+
+%% A stopped Mnesia may probe every schema member for running_db_nodes.
+join_view() ->
+    case mnesia:system_info(is_running) of
+        yes -> ekka_mnesia:cluster_view();
+        _ -> {[], []}
+    end.
 
 %% @private
 %% A report is accepted only when this monitor is the leader at processing time.
@@ -266,6 +306,13 @@ handle_info({timeout, Ref, confirm_partition}, State) when is_reference(Ref) ->
     case get(?CONFIRM_RETRY_KEY) of
         Ref -> handle_info(confirm_partition, State);
         _ -> {noreply, State}
+    end;
+
+%% A join must not accelerate confirmation of an unrelated partition.
+handle_info({confirm_partition, Peers}, State = #state{partitions = Partitions}) ->
+    case ordsets:is_disjoint(Peers, Partitions) of
+        true -> {noreply, State};
+        false -> handle_info(confirm_partition, State)
     end;
 
 %% Confirm if we should report the partitions

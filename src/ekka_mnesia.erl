@@ -418,6 +418,9 @@ do_join(Node, Joined) ->
     try
         Monitor = whereis(mnesia_monitor),
         ets:insert(Tab, {monitor, Monitor}),
+        %% A join can reconnect replicas before the first partition confirmation.
+        %% A timeout or an older target must not prevent the join.
+        _ = rpc:call(Node, ekka_node_monitor, before_join, [node()], 1000),
         ensure_ok(connect(Node)),
         ensure_ok(copy_schema(node())),
         copy_tables(),
