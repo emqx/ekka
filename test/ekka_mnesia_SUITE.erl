@@ -119,6 +119,32 @@ t_remove_from_cluster(_) ->
         ok = ekka_ct:stop_slave(N1)
     end.
 
+t_diagnosis_busy_dets(_) ->
+    Node = ekka_ct:start_slave(node, busy_dets),
+    try
+        ok = rpc:call(Node, ekka_mnesia, start, []),
+        ?assertEqual(ok, rpc:call(Node, ?MODULE, check_busy_dets, [], 5000))
+    after
+        ok = ekka_ct:stop_slave(Node)
+    end.
+
+check_busy_dets() ->
+    Tab = busy_dets,
+    {atomic, ok} = mnesia:create_table(Tab, [{disc_only_copies, [node()]}]),
+    mnesia_lib:set({Tab, load_node}, unknown),
+    Owner = dets:info(Tab, owner),
+    true = erlang:suspend_process(Owner),
+    try
+        Result = rpc:call(node(), ekka_mnesia, diagnosis_tab, [Tab], 2000),
+        ?assertMatch(<<"Table busy_dets is waiting for one of the nodes: []", _/binary>>,
+                     iolist_to_binary(Result))
+    after
+        erlang:resume_process(Owner)
+    end,
+    {atomic, ok} = mnesia:delete_table(Tab),
+    ?assertMatch(<<"Not able to read table info for busy_dets", _/binary>>,
+                 iolist_to_binary(ekka_mnesia:diagnosis_tab(Tab))).
+
 t_diagnosis_tab(_)->
     TestTab = test_tab_1,
     N1 = ekka_ct:start_slave(node, n1),

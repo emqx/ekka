@@ -642,12 +642,12 @@ diagnosis(BadTables) ->
 -spec diagnosis_tab(atom()) -> iolist().
 diagnosis_tab(Tab) ->
     try
-        Props = mnesia:table_info(Tab, all),
-        TabNodes = proplists:get_value(all_nodes, Props),
-        KnownDown = mnesia_recover:get_mnesia_downs(),
+        %% Asking for all properties also queries the size of a busy DETS table.
         LocalNode = node(),
-        case proplists:get_value(load_node, Props) of
+        case mnesia:table_info(Tab, load_node) of
             unknown ->
+                TabNodes = mnesia:table_info(Tab, all_nodes),
+                KnownDown = mnesia_recover:get_mnesia_downs(),
                 io_lib:format("Table ~p is waiting for one of the nodes: ~p ~n",
                               [Tab, (TabNodes--KnownDown)--[LocalNode]]);
             LocalNode ->
