@@ -46,7 +46,7 @@
 -export([is_converged/0, is_all_alive/0, all_alive/0, unreachable_members/0]).
 
 %% Monitor API
--export([monitor/3]).
+-export([monitor/3, replace_monitor/2]).
 
 %% Announce API
 -export([announce/1]).
@@ -241,6 +241,10 @@ unreachable_members() ->
 monitor(Type, PidOrFun, OnOff) ->
     call({monitor, {Type, PidOrFun, OnOff}}).
 
+-spec(replace_monitor(event_type(), function()) -> ok).
+replace_monitor(Type, Fun) when is_function(Fun) ->
+    call({replace_monitor, {Type, Fun}}).
+
 -spec(announce(join | leave | heal | {force_leave, node()}) -> ok).
 announce(Action) ->
     call({announce, Action}).
@@ -343,6 +347,9 @@ handle_call({monitor, {Type, PidOrFun, true}}, _From, State) ->
 
 handle_call({monitor, {Type, PidOrFun, false}}, _From, State) ->
     reply(ok, del_monitor({Type, PidOrFun}, State));
+
+handle_call({replace_monitor, {Type, Fun}}, _From, State) ->
+    reply(ok, replace_monitor(Type, Fun, State));
 
 handle_call({announce, Action}, _From, State)
     when Action == join; Action == leave; Action == heal ->
@@ -572,3 +579,8 @@ del_monitor({Type, PidOrFun}, S = #state{monitors = Monitors}) ->
             S#state{monitors = lists:delete({{Type, PidOrFun}, MRef}, Monitors)}
     end.
 
+replace_monitor(Type, Fun, S = #state{monitors = Monitors}) ->
+    %% Replace function callbacks for Type; process monitors are kept.
+    Remaining = [M || M = {{T, PidOrFun}, _} <- Monitors,
+                       T =/= Type orelse not is_function(PidOrFun)],
+    add_monitor({Type, Fun}, S#state{monitors = Remaining}).

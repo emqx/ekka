@@ -60,6 +60,7 @@
 %% Membership Monitor API
 -export([ monitor/1
         , monitor/2
+        , replace_monitor/2
         , unmonitor/1
         , unmonitor/2
         ]).
@@ -229,6 +230,9 @@ monitor(Type) when ?IS_MON_TYPE(Type) ->
 
 monitor(Type, Fun) when is_function(Fun), ?IS_MON_TYPE(Type) ->
     ekka_membership:monitor(Type, Fun, true).
+
+replace_monitor(Type, Fun) when is_function(Fun), ?IS_MON_TYPE(Type) ->
+    ekka_membership:replace_monitor(Type, Fun).
 
 unmonitor(Type) when ?IS_MON_TYPE(Type) ->
     ekka_membership:monitor(Type, self(), false).
