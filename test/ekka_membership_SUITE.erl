@@ -117,6 +117,83 @@ t_partition_occurred(_) ->
 t_partition_healed(_) ->
     ok = ekka_membership:partition_healed(['n2@127.0.0.1']).
 
+t_replace_stale_fun_monitor(_) ->
+    Module = ekka_membership_monitor_fixture,
+    Dir = filename:join(os:getenv("TMPDIR", "/tmp"),
+                        "ekka-membership-" ++ integer_to_list(erlang:unique_integer([positive]))),
+    File = filename:join(Dir, atom_to_list(Module) ++ ".beam"),
+    Peer = 'n2@127.0.0.1',
+    ok = file:make_dir(Dir),
+    true = code:add_patha(Dir),
+    ok = file:write_file(File, fixture_beam(Module, old)),
+    try
+        {module, Module} = code:load_binary(Module, File, fixture_beam(Module, old)),
+        OldFun = Module:local_fun(),
+        ok = ekka:monitor(partition, OldFun),
+        ok = ekka:monitor(partition),
+        ok = file:write_file(File, fixture_beam(Module, new)),
+        {module, Module} = code:load_binary(Module, File, fixture_beam(Module, new)),
+        _ = code:purge(Module),
+        ?assertEqual(true, is_badfun(OldFun, {partition, {occurred, Peer}})),
+        register(ekka_membership_callback_sink, self()),
+        ok = ekka:replace_monitor(partition, fun ?MODULE:partition_callback/1),
+        Owner = whereis(ekka_membership),
+        OwnerRef = monitor(process, Owner),
+        ok = ekka_membership:partition_occurred(Peer),
+        receive
+            {partition_event, {partition, {occurred, Peer}}} -> ok
+        after 1000 ->
+            ct:fail(missing_partition_callback)
+        end,
+        receive
+            {partition, {occurred, Peer}} -> ok
+        after 1000 ->
+            ct:fail(missing_partition_process_monitor)
+        end,
+        receive
+            {'DOWN', OwnerRef, process, Owner, Reason} -> ct:fail({membership_crashed, Reason})
+        after 0 ->
+            ok
+        end,
+        demonitor(OwnerRef, [flush]),
+        ok = ekka:unmonitor(partition)
+    after
+        catch unregister(ekka_membership_callback_sink),
+        code:purge(Module),
+        code:delete(Module),
+        code:purge(Module),
+        code:del_path(Dir),
+        _ = file:delete(File),
+        _ = file:del_dir(Dir)
+    end.
+
+partition_callback(Event) ->
+    case whereis(ekka_membership_callback_sink) of
+        undefined -> ok;
+        Pid -> Pid ! {partition_event, Event}
+    end.
+
+is_badfun(Fun, Arg) ->
+    case catch Fun(Arg) of
+        {'EXIT', {{badfun, _}, _}} -> true;
+        _ -> false
+    end.
+
+fixture_beam(Module, Version) ->
+    Forms = [ {attribute, 1, module, Module}
+            , {attribute, 1, export, [{local_fun, 0}, {callback, 1}, {version, 0}]}
+            , parse_form("local_fun() -> fun callback/1.")
+            , parse_form("callback(Event) -> Event.")
+            , parse_form("version() -> " ++ atom_to_list(Version) ++ ".")
+            ],
+    {ok, Module, Beam} = compile:forms(Forms, [binary]),
+    Beam.
+
+parse_form(Source) ->
+    {ok, Tokens, _} = erl_scan:string(Source),
+    {ok, Form} = erl_parse:parse_form(Tokens),
+    Form.
+
 t_announce(_) ->
     ok = ekka_membership:announce(leave).
 
@@ -217,4 +294,3 @@ member(I) ->
             mnesia = running,
             ltime  = erlang:timestamp()
            }.
-
