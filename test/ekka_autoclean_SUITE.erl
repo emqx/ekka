@@ -105,6 +105,58 @@ t_busy_retries(_) ->
         wait_removed(Peer)
     end).
 
+t_mutual_removal(_) ->
+    A = isolated_member(clean_a),
+    B = isolated_member(clean_b),
+    Test = self(),
+    try
+        ok = erpc:call(B, ekka, join, [A]),
+        [begin
+             true = monitor_node(N, true),
+             ok = erpc:call(N, ekka, callback, [invalidated, fun() ->
+                 Test ! {expired, node(), self()},
+                 receive stop -> ok after 10000 -> ok end
+             end])
+         end || N <- [A,B]],
+        Cookie = erpc:call(B, erlang, get_cookie, []),
+        true = erpc:call(B, erlang, set_cookie, [A, autoclean_disconnected]),
+        true = erpc:call(B, erlang, disconnect_node, [A]),
+        Id = ekka_member_state_SUITE:cookie(A),
+        [begin
+             ekka_member_state_SUITE:await(fun() ->
+                 erpc:call(N, ekka_member_state, phase, [Peer]) =:= removed
+             end),
+             ?assertEqual([N], erpc:call(N, mnesia, system_info, [db_nodes])),
+             ?assertEqual({Id, 1, {removed, 2}}, erpc:call(N, ekka_member_admission, identity, [Peer])),
+             ?assertEqual(ok, erpc:call(N, ekka_member_admission, status, []))
+         end || {N, Peer} <- [{A,B}, {B,A}]],
+        true = erpc:call(B, erlang, set_cookie, [A, Cookie]),
+        pong = erpc:call(B, net_adm, ping, [A]),
+        %% One event must communicate both decisions without reporting a new partition.
+        Monitor = erpc:call(A, erlang, whereis, [ekka_node_monitor]),
+        ekka_node_monitor_SUITE:inconsistent(Monitor, B),
+        Shutdown = [receive {expired, N, Worker} -> Worker after 6000 -> error({still_active, N}) end
+                    || N <- [A,B]],
+        [begin
+             ?assertEqual([], erpc:call(N, ekka_node_monitor, partitions, [])),
+             ?assertEqual({error, {member_rejected, {expired, Id, 1, {removed, 2}}}},
+                          erpc:call(N, ekka_member_admission, status, []))
+         end || N <- [A,B]],
+        [Worker ! stop || Worker <- Shutdown],
+        [ekka_member_admission_SUITE:down(N) || N <- [A,B]]
+    after
+        ekka_ct:stop_slave(B),
+        ekka_ct:stop_slave(A)
+    end.
+
+isolated_member(Name) ->
+    N = ekka_ct:start_slave(node, Name),
+    ekka_member_admission_SUITE:callbacks(N),
+    ok = erpc:call(N, application, set_env, [ekka, cluster_autoclean, 1500, [{persistent, true}]]),
+    ok = erpc:call(N, ekka, start, []),
+    ekka_member_state_SUITE:await_enabled(N),
+    N.
+
 t_schema_delete_failure_retries(_) ->
     with_peer(autoclean_schema_abort, fun(Peer) ->
         Test = self(),

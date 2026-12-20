@@ -2,6 +2,8 @@
 
 -export([remove/2, start_link/4, init/4, reconcile/1, admission/1, outcome/1, check_offline/1]).
 
+-record(attempt, {node, cookie, ref, previous, target = offline}).
+
 remove(Node, Check) ->
     case whereis(ekka_removal_workers) of
         undefined -> {error, removal_worker_not_started};
@@ -38,8 +40,14 @@ init(Node, Check, {Caller, Ref}, Fresh) ->
     end.
 
 begin_removal(Node, Check, Worker) ->
-    case ekka_member_removal:phase(Node) of
-        Phase when Phase =:= pending; Phase =:= pending_after_removal -> reconcile_locked(Node);
+    case ekka_member_state:repair_locked(Node) of
+        ok -> remove_current(Node, Check, Worker);
+        Error -> Error
+    end.
+
+remove_current(Node, Check, Worker) ->
+    case ekka_member_state:phase(Node) of
+        Phase when Phase =:= pending; Phase =:= pending_after_removal -> reconcile_current(Node);
         unavailable -> {error, removal_table_unavailable};
         Previous ->
             case Check() of
@@ -52,7 +60,7 @@ remove_member(Node, Check, Previous, Worker) ->
     case lists:member(Node, ekka_mnesia:running_nodes()) of
         true -> start_attempt(Node, Check, Previous, Worker);
         false ->
-            case ekka_member_removal:member(Node) of
+            case ekka_member_state:member(Node) of
                 true -> probe_offline_member(Node, Check, Previous);
                 false -> {error, node_not_in_cluster};
                 unavailable -> {error, cluster_view_unavailable}
@@ -89,29 +97,29 @@ remove_offline(Node, Check, removed) ->
         Error -> Error
     end;
 remove_offline(Node, Check, Previous) ->
-    case register_pending(Node, Check, make_ref()) of
-        ok -> delete_if_current(Node, Check, offline, Previous);
-        Error -> Error
-    end.
+    start_attempt(Node, Check, Previous, offline).
 
 start_attempt(Node, Check, Previous, Worker) ->
-    Attempt = make_ref(),
-    case register_pending(Node, Check, Attempt) of
+    Ref = make_ref(),
+    Attempt = #attempt{node = Node, cookie = mnesia:table_info(schema, cookie),
+                       ref = Ref, previous = Previous},
+    case register_pending(Node, Check, Ref) of
+        ok when Worker =:= offline -> delete_if_current(Attempt, Check);
         ok ->
             case Check() of
-                true -> prepare(Node, Check, Previous, Worker, Attempt);
-                false -> abort(Node, offline, Previous, ignore)
+                true -> prepare(Attempt, Check, Worker);
+                false -> abort(Attempt, ignore)
             end;
         Error -> Error
     end.
 
 register_pending(Node, Check, Mode) ->
-    case ekka_member_removal:register_pending(Node, Mode) of
+    case ekka_member_state:register_pending(Node, Mode) of
         {error, no_retained_disc_copy} ->
-            case ekka_member_removal:ensure_retained_copy(Node) of
+            case ekka_member_state:ensure_retained_copy(Node) of
                 ok ->
                     case Check() of
-                        true -> ekka_member_removal:register_pending(Node, Mode);
+                        true -> ekka_member_state:register_pending(Node, Mode);
                         false -> ignore
                     end;
                 Error -> Error
@@ -119,29 +127,29 @@ register_pending(Node, Check, Mode) ->
         Result -> Result
     end.
 
-prepare(Node, Check, Previous, Worker, Attempt) ->
+prepare(#attempt{node = Node, cookie = Cookie, ref = Ref} = Attempt, Check, Worker) ->
     Contacts = ekka_mnesia:cluster_nodes(all) -- [Node],
-    Cookie = mnesia:table_info(schema, cookie),
-    case rpc:call(Node, ekka_leave_finalizer, start, [{Worker, self(), Cookie, Attempt}, Contacts], 5000) of
+    try erpc:call(Node, ekka_leave_finalizer, start, [{Worker, self(), Cookie, Ref}, Contacts], 5000) of
         {ok, Pid} ->
+            Online = Attempt#attempt{target = Pid},
             case ekka_leave_finalizer:prepare(Pid) of
-                ok -> delete_if_current(Node, Check, Pid, Previous);
-                {error, foreign_schema} -> delete_if_current(Node, Check, Pid, Previous);
-                Error -> abort(Node, Pid, Previous, Error)
+                ok -> delete_if_current(Online, Check);
+                {error, foreign_schema} -> delete_if_current(Online, Check);
+                Error -> abort(Online, Error)
             end;
-        {badrpc, nodedown} -> delete_if_current(Node, Check, offline, Previous);
-        Error -> abort(Node, offline, Previous, {error, {prepare_failed, Error}})
+        Error -> abort(Attempt, {error, {prepare_failed, Error}})
+    catch
+        error:{erpc, noconnection} -> delete_if_current(Attempt, Check);
+        Class:Reason -> abort(Attempt, {error, {prepare_failed, {Class, Reason}}})
     end.
 
-delete_if_current(Node, Check, Target, Previous) ->
+delete_if_current(#attempt{node = Node} = Attempt, Check) ->
     case Check() of
-        false -> abort(Node, Target, Previous, ignore);
+        false -> abort(Attempt, ignore);
         true ->
             case delete_schema_copy(Node) of
-                ok ->
-                    Result = finish_removal(Node, schema_committed, removed, 3),
-                    {finalize, Target, removed, Result};
-                {error, Reason} -> abort(Node, Target, Previous, {error, Reason})
+                ok -> finish_removal(Attempt, schema_committed, removed, ok);
+                Error -> abort(Attempt, Error)
             end
     end.
 
@@ -151,47 +159,92 @@ delete_schema_copy(Node) ->
         Error -> Error
     end.
 
-finish_removal(Node, Outcome, Expected, Retries) ->
-    case ekka_member_removal:finish(Node, Outcome) of
-        ok -> ok;
+abort(#attempt{previous = Previous} = Attempt, Result) ->
+    finish_removal(Attempt, {aborted, Previous}, aborted, Result).
+
+finish_removal(#attempt{node = N, cookie = Id, ref = Ref, target = Target} = A, Outcome, Expected, Result) ->
+    case confirm(A, Outcome, Expected, 3) of
+        {ok, Decision} ->
+            Reply = case Expected of
+                removed -> save_removal(N, Id, Ref, Decision);
+                aborted -> Result
+            end,
+            {finalize, Target, {N, Id, Ref, Expected}, Reply};
         Error ->
-            case ekka_member_removal:phase(Node) of
-                Expected -> ok;
-                Phase when Retries > 0,
-                    (Phase =:= pending orelse Phase =:= pending_after_removal orelse Phase =:= unavailable) ->
-                    timer:sleep(1000),
-                    finish_removal(Node, Outcome, Expected, Retries - 1);
-                _ -> finish_error(Outcome, Error)
+            %% The worker exits after replying. A prepared target then queries its own receipt.
+            logger:error("Removal unresolved: cluster=~p target=~p coordinator=~p attempt=~p "
+                         "schema_result=~p receipt=unknown reason=~p", [Id, N, node(), Ref, Outcome, Error]),
+            case Expected of
+                removed -> {error, {removal_committed_decision_pending, Error}};
+                aborted -> {error, {pending_removal, Result, Error}}
             end
     end.
 
-finish_error(schema_committed, Error) -> {error, {removal_committed_decision_pending, Error}};
-finish_error({aborted, _}, Error) -> Error.
+confirm(#attempt{node = Node, cookie = Cookie, ref = Ref} = A, Outcome, Expected, Retries) ->
+    Result = ekka_member_state:finish(Node, Ref, Outcome),
+    case ekka_member_state:receipt(Node, Ref, Cookie) of
+        {Expected, Decision} -> {ok, Decision};
+        {pending, _} when Retries > 0 ->
+            timer:sleep(1000),
+            confirm(A, Outcome, Expected, Retries - 1);
+        _ when Result =:= ok -> {error, receipt_unavailable};
+        _ -> Result
+    end.
 
-abort(Node, Target, Previous, Result) ->
-    case finish_removal(Node, {aborted, Previous}, Previous, 3) of
-        ok -> {finalize, Target, aborted, Result};
-        Error -> {error, {pending_removal, Result, Error}}
+save_removal(Node, Cookie, Ref, Decision) ->
+    case ekka_member_snapshot:observe(Cookie, #{Node => Decision}) of
+        ok ->
+            logger:notice("Removal committed: cluster=~p target=~p coordinator=~p attempt=~p "
+                          "decision=~p coordinator_snapshot=ok", [Cookie, Node, node(), Ref, Decision]),
+            ok;
+        {error, Why} ->
+            Details = #{cluster => Cookie, target => Node, coordinator => node(), attempt => Ref,
+                        decision => Decision, reason => Why},
+            logger:error("Removal committed but coordinator snapshot failed: ~p", [Details]),
+            {error, {removal_committed_snapshot_failed, Details}}
     end.
 
 complete_online({finalize, offline, _, Result}) -> Result;
-complete_online({finalize, Pid, Outcome, Result}) ->
-    case ekka_leave_finalizer:finish(Pid, Outcome) of
+complete_online({finalize, Pid, {_, _, _, Outcome} = Receipt, Result}) ->
+    case ekka_leave_finalizer:finish(Pid, Receipt) of
         ok -> Result;
         Failure -> {error, {Outcome, Result, Failure}}
     end;
 complete_online(Result) -> Result.
 
 reconcile(Node) ->
-    ekka_member_removal:with_lock(Node, fun() -> reconcile_locked(Node) end).
+    ekka_member_state:with_lock(Node, fun() -> reconcile_locked(Node) end).
 
 reconcile_locked(Node) ->
+    case ekka_member_state:repair_locked(Node) of
+        ok -> reconcile_current(Node);
+        Error -> Error
+    end.
+
+reconcile_current(Node) ->
     case outcome(Node) of
+        {removed, true} ->
+            case lists:member(Node, ekka_mnesia:running_nodes()) of
+                true -> ok;
+                false -> remove_offline(Node, fun() ->
+                    ekka_member_state:phase(Node) =:= removed andalso
+                        not lists:member(Node, ekka_mnesia:running_nodes())
+                end, removed)
+            end;
         {Phase, false} when Phase =:= pending; Phase =:= pending_after_removal ->
-            ekka_member_removal:finish(Node, removed);
+            case ekka_member_state:pending(Node) of
+                {ok, Ref} ->
+                    Cookie = mnesia:table_info(schema, cookie),
+                    A = #attempt{node = Node, cookie = Cookie, ref = Ref},
+                    case confirm(A, removed, removed, 0) of
+                        {ok, Decision} -> save_removal(Node, Cookie, Ref, Decision);
+                        Error -> Error
+                    end;
+                unknown -> {error, removal_state_changed}
+            end;
         {Phase, true} when Phase =:= pending; Phase =:= pending_after_removal ->
             {error, {previous_removal_unconfirmed, Details}} = Error = uncertain(Node, Phase),
-            gen_server:cast(ekka_member_removal, {uncertain, Node, Details}),
+            gen_server:cast(ekka_member_state, {uncertain, Node, Details}),
             Error;
         {unavailable, _} -> {error, removal_table_unavailable};
         {_, unavailable} -> {error, cluster_view_unavailable};
@@ -199,13 +252,13 @@ reconcile_locked(Node) ->
     end.
 
 outcome(Node) ->
-    {ekka_member_removal:phase(Node), ekka_member_removal:member(Node)}.
+    {ekka_member_state:phase(Node), ekka_member_state:member(Node)}.
 
 admission(Node) ->
-    case ekka_member_removal:protocol() of
+    case ekka_member_state:protocol() of
         legacy -> ok;
         enabled ->
-            case ekka_member_removal:phase(Node) of
+            case ekka_member_state:phase(Node) of
                 Phase when Phase =:= pending; Phase =:= pending_after_removal -> uncertain(Node, Phase);
                 unavailable -> {error, removal_table_unavailable};
                 _ -> ok
@@ -214,7 +267,7 @@ admission(Node) ->
     end.
 
 uncertain(Node, Phase) ->
-    Details = #{target => Node, observer => node(), initiator => ekka_member_removal:pending_initiator(Node),
+    Details = #{target => Node, observer => node(), initiator => ekka_member_state:pending_initiator(Node),
                 last_confirmed => Phase, reason => missing_schema_result,
-                schema_member => ekka_member_removal:member(Node), target_stopped => unknown},
+                schema_member => ekka_member_state:member(Node), target_stopped => unknown},
     {error, {previous_removal_unconfirmed, Details}}.

@@ -316,3 +316,30 @@ with_stopped_mnesia(Test) ->
     after
         ok = ekka_ct:stop_slave(Node)
     end.
+
+t_delete_schema_residue(_) ->
+    with_stopped_mnesia(fun(N, File) ->
+        ok = erpc:call(N, meck, new, [mnesia_schema, [unstick, passthrough, no_link]]),
+        ok = erpc:call(N, meck, expect, [mnesia_schema, delete_schema2, fun() -> ok end]),
+        ?assertMatch({error, {incomplete_delete, _, _}}, erpc:call(N, ekka_mnesia, delete_schema, [])),
+        ?assert(filelib:is_regular(File)),
+        ok = erpc:call(N, meck, unload, [mnesia_schema]),
+        Extra = filename:join(filename:dirname(File), "unexpected"),
+        ok = file:write_file(Extra, <<"data">>),
+        ?assertMatch({error, {incomplete_delete, _, ["unexpected"]}},
+                     erpc:call(N, ekka_mnesia, delete_schema, [])),
+        ?assertEqual({ok, <<"data">>}, file:read_file(Extra)),
+        ?assertMatch({error, {incomplete_database, _}}, erpc:call(N, ekka_member_snapshot, inspect, []))
+    end).
+
+t_database_before_first_start(_) ->
+    N = ekka_ct:start_slave(node, first_start),
+    try
+        ?assertEqual(fresh, erpc:call(N, ekka_member_snapshot, inspect, [])),
+        Dir = erpc:call(N, ekka_mnesia, data_dir, []),
+        ok = filelib:ensure_dir(Dir),
+        ok = erpc:call(N, mnesia, create_schema, [[N]]),
+        ?assertEqual({ok, ["FALLBACK.BUP"]}, file:list_dir(Dir)),
+        ?assertEqual(legacy, erpc:call(N, ekka_member_snapshot, inspect, []))
+    after ekka_ct:stop_slave(N)
+    end.

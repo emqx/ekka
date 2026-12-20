@@ -90,6 +90,89 @@ t_run_after(_) ->
 t_partitions(_) ->
     [] = ekka_node_monitor:partitions().
 
+t_check_after_mnesia_up(_) ->
+    with_validation_peers(fun(A, B, Monitor, Id) ->
+        inconsistent(Monitor, B),
+        Check = next_check(B),
+        Monitor ! {mnesia_system_event, {mnesia_up, B}},
+        ?assertEqual([], partitions(A)),
+        %% An undef inside the new entry point is a transient failure.
+        Check ! nested_undef,
+        Retry = next_check(B),
+        ?assertEqual([], partitions(A)),
+        ?assertEqual(ok, erpc:call(A, ekka_member_admission, status, [])),
+        Retry ! {reply, {Id, 1, {active, 1}}},
+        ekka_member_state_SUITE:await(fun() -> partitions(A) =:= [B] end)
+    end).
+
+t_ignore_previous_connection(_) ->
+    with_validation_peers(fun(A, B, Monitor, Id) ->
+        inconsistent(Monitor, B),
+        _First = next_check(B),
+        Ref = validation_ref(Monitor, B),
+        ?assert(is_reference(Ref)),
+        Cookie = erpc:call(B, erlang, get_cookie, []),
+        true = erpc:call(B, erlang, set_cookie, [A, monitor_disconnected]),
+        true = erpc:call(B, erlang, disconnect_node, [A]),
+        ekka_member_state_SUITE:await(fun() -> validation_ref(Monitor, B) =:= undefined end),
+        true = erpc:call(B, erlang, set_cookie, [A, Cookie]),
+        pong = erpc:call(B, net_adm, ping, [A]),
+        inconsistent(Monitor, B),
+        New = next_check(B),
+        NewRef = validation_ref(Monitor, B),
+        ?assert(is_reference(NewRef)),
+        ?assertNotEqual(Ref, NewRef),
+        Monitor ! {partition_identity, B, Ref, {Id, 1, {active, 1}}},
+        Monitor ! {partition_identity, B, Ref, {Id, 1, {removed, 2}}},
+        ?assertEqual([], partitions(A)),
+        ?assertEqual(ok, erpc:call(A, ekka_member_admission, status, [])),
+        Reply = {reply, {Id, 1, {active, 1}}},
+        New ! Reply,
+        %% Reconnecting Mnesia may also report the partition on this connection.
+        ekka_member_state_SUITE:await(fun() ->
+            receive {checking, B, Pid} -> Pid ! Reply after 0 -> ok end,
+            partitions(A) =:= [B]
+        end)
+    end).
+
+with_validation_peers(Test) ->
+    A = ekka_member_admission_SUITE:start(validation_a),
+    B = ekka_member_admission_SUITE:start(validation_b),
+    Parent = self(),
+    try
+        ok = erpc:call(B, ekka, join, [A]),
+        ok = erpc:call(A, application, set_env, [ekka, cluster_autoheal, false]),
+        {Id, 1, {active, 1}} = erpc:call(B, ekka_member_admission, identity, [A]),
+        ekka_member_state_SUITE:join_hook(B, ekka_member_admission, identity, fun(Peer) ->
+            case self() =:= whereis(ekka_node_monitor) of
+                true -> meck:passthrough([Peer]);
+                false ->
+                    Parent ! {checking, node(), self()},
+                    receive
+                        nested_undef -> ?MODULE:missing_identity(Peer);
+                        {reply, Reply} -> Reply
+                    after 5000 -> unknown
+                    end
+            end
+        end),
+        Test(A, B, erpc:call(A, erlang, whereis, [ekka_node_monitor]), Id)
+    after
+        ekka_ct:stop_slave(B),
+        ekka_ct:stop_slave(A)
+    end.
+
+inconsistent(Monitor, Peer) ->
+    Monitor ! {mnesia_system_event, {inconsistent_database, running_partitioned_network, Peer}}.
+
+next_check(B) ->
+    receive {checking, B, Pid} -> Pid after 8000 -> error(no_check) end.
+
+partitions(N) -> erpc:call(N, ekka_node_monitor, partitions, []).
+
+validation_ref(Monitor, B) ->
+    {dictionary, Dict} = erpc:call(node(Monitor), erlang, process_info, [Monitor, dictionary]),
+    proplists:get_value({ekka_node_monitor, validating, B}, Dict).
+
 t_handle_unexpected(_) ->
     {reply, ignore, state} = ekka_node_monitor:handle_call(req, from, state),
     {noreply, state} = ekka_node_monitor:handle_cast(msg, state),

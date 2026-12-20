@@ -72,6 +72,12 @@ join(Node, _) when Node =:= node() ->
 join(Node, auto) ->
     join(Node, {auto, fun() -> true end});
 join(Node, Mode) when is_atom(Node) ->
+    case ekka_member_admission:status() of
+        ok -> do_join(Node, Mode);
+        Error -> Error
+    end.
+
+do_join(Node, Mode) ->
     case ekka_mnesia:is_node_in_cluster(Node) of
         true ->
             case duplicate_join(Node) of
@@ -81,14 +87,16 @@ join(Node, Mode) when is_atom(Node) ->
             end;
         false ->
             with_running_target(Node, fun() ->
-                ekka_mnesia:join_and_reboot(Node, fun() -> prepare_join(Node, Mode) end,
+                Origin = case Mode of manual -> manual; {auto, _} -> auto end,
+                ekka_mnesia:join_and_reboot(Node, Origin, fun() -> prepare_join(Node, Mode) end,
                     fun() -> reboot(fun ekka:start_for_application/0) end)
             end)
     end.
 
 %% Both local membership and the preferred target can change while entering the guard.
 prepare_join(Node, Mode) ->
-    case validate_join(Node, Mode) of
+    case ekka_member_admission:status() =:= ok andalso validate_join(Node, Mode) of
+        false -> ekka_member_admission:status();
         ok -> with_running_target(Node, fun() -> prepare(join) end);
         Result -> Result
     end.
@@ -124,8 +132,8 @@ duplicate_join(Node) ->
 %% @doc Leave from the cluster.
 -spec(leave() -> ok | {error, any()}).
 leave() ->
-    case ekka_member_removal:protocol() of
-        legacy -> legacy_leave();
+    case ekka_member_state:protocol() of
+        legacy -> legacy_change(fun legacy_leave/0);
         enabled ->
             case ekka_mnesia:running_nodes() -- [node()] of
                 [_ | _] = Peers -> leave_via(Peers);
@@ -143,6 +151,14 @@ leave_via([Peer | Rest]) ->
     end.
 
 always() -> true.
+
+legacy_change(Action) ->
+    ekka_member_state:legacy_operation([node()], fun() ->
+        case ekka_member_state:protocol() of
+            legacy -> Action();
+            _ -> {error, cluster_view_changed}
+        end
+    end).
 
 legacy_leave() ->
     Result = ekka_mnesia:guarded(node(), [], fun() ->
@@ -165,9 +181,9 @@ force_leave(Node) ->
 force_leave(Node, _Check) when Node =:= node() ->
     ignore;
 force_leave(Node, Check) ->
-    case ekka_member_removal:protocol() of
+    case ekka_member_state:protocol() of
         enabled -> ekka_removal_worker:remove(Node, Check);
-        legacy -> legacy_force_leave(Node, Check);
+        legacy -> legacy_change(fun() -> legacy_force_leave(Node, Check) end);
         unavailable -> {error, cluster_view_unavailable}
     end.
 

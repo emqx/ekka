@@ -21,7 +21,10 @@
 -export([start/2, stop/1]).
 
 start(_Type, _Args) ->
-    ekka_sup:start_link().
+    case ekka_member_admission:postcheck() of
+        ok -> ekka_sup:start_link();
+        Error -> Error
+    end.
 
 stop(_State) ->
 	ok.

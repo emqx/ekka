@@ -255,7 +255,7 @@ t_failed_cluster_probe(Config) ->
     assert_view(A, [A]),
     assert_view(B, [B]),
     ok = rpc:call(C, ekka_mnesia, ensure_started, []),
-    ok = rpc:call(C, mnesia, wait_for_tables, [[ekka_member_removal], 5000]),
+    ok = erpc:call(C, mnesia, wait_for_tables, [[ekka_member_state], 5000]),
     ?assertEqual(ok, discover(B, Seeds)),
     assert_view(B, [B, C, D]).
 
@@ -370,8 +370,10 @@ t_guard_order(Config) ->
 
 t_release_on_failure(Config) ->
     [A, B, C, _] = proplists:get_value(nodes, Config),
-    ?assertError(failed_prepare, ekka_mnesia:join_cluster(B, fun() -> error(failed_prepare) end)),
-    assert_free(node()),
+    ok = erpc:call(A, fun() ->
+        ?assertError(failed_prepare, ekka_mnesia:join_cluster(B, fun() -> error(failed_prepare) end))
+    end),
+    assert_free(A),
     assert_free(B),
     Parent = self(),
     Holder = spawn(A, fun() ->

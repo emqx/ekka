@@ -100,8 +100,10 @@ start_for_application() ->
 start(StartMnesia) ->
     case StartMnesia() of
         ok ->
-            {ok, _Apps} = application:ensure_all_started(ekka),
-            ok;
+            case application:ensure_all_started(ekka) of
+                {ok, _Apps} -> ekka_member_admission:status();
+                {error, Reason} -> {error, Reason}
+            end;
         {error, Reason} ->
             {error, Reason}
     end.

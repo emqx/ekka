@@ -63,6 +63,8 @@
 -define(RETRY_LOG_INTERVAL, 60000).
 -define(REPORT_TIMEOUT, 5000).
 -define(REPORT_CALL_TIMEOUT, 4000).
+-define(VALIDATION(Node), {?MODULE, validating, Node}).
+-define(VALIDATION_TIMEOUT, 2000).
 -define(HEAL_CALL_TIMEOUT, 9000).
 -define(LOG(Level, Format, Args),
         logger:Level("Ekka(Monitor): " ++ Format, Args)).
@@ -219,6 +221,13 @@ handle_call(Req, _From, State) ->
 handle_cast({heartbeat, _FromNode}, State) ->
     {noreply, State};
 
+handle_cast({heartbeat, FromNode, Summary}, State) ->
+    _ = ekka_member_admission:check_peer(FromNode, Summary),
+    {noreply, State};
+handle_cast({member_expired, Id, Grant, Decision}, State) ->
+    _ = ekka_member_admission:observe(Id, Grant, Decision),
+    {noreply, State};
+
 handle_cast({suspect, FromNode, TargetNode}, State) ->
     ?LOG(info, "Suspect from ~s: ~s~n", [FromNode, TargetNode]),
     spawn(fun() ->
@@ -250,6 +259,7 @@ handle_info({nodeup, Node, _Info}, State) ->
     {noreply, State};
 
 handle_info({nodedown, Node, _Info}, State) ->
+    erase(?VALIDATION(Node)),
     ekka_membership:node_down(Node),
     run_after(3000, {suspect, Node}),
     {noreply, State};
@@ -283,15 +293,26 @@ handle_info({mnesia_system_event, {mnesia_down, Node}}, State) ->
     ekka_membership:mnesia_down(Node),
     {noreply, State};
 
-handle_info({mnesia_system_event, {inconsistent_database, Context, Node}},
-            State = #state{partitions = Partitions}) ->
+handle_info({mnesia_system_event, {inconsistent_database, Context, Node}}, State) ->
     ?LOG(critical, "Network partition detected from node ~s: ~p", [Node, Context]),
-    ekka_membership:partition_occurred(Node),
-    NewPartitions = lists:usort([Node | Partitions]),
-    maybe_resume_retry(NewPartitions),
-    %% A fresh Mnesia event can arrive while the same peer is still listed.
-    put(?EPISODE_KEY, make_ref()),
-    {noreply, State#state{partitions = NewPartitions}};
+    case ekka_member_state:protocol() of
+        legacy -> partition(Node, State);
+        _ ->
+            validate_partition(Node),
+            {noreply, State}
+    end;
+
+handle_info({partition_identity, Node, Ref, Reply}, State) ->
+    case get(?VALIDATION(Node)) of
+        Ref -> validated(Node, Ref, Reply, State);
+        _ -> {noreply, State}
+    end;
+handle_info({retry_validation, Node, Ref}, State) ->
+    case get(?VALIDATION(Node)) of
+        Ref -> validate_partition(Node);
+        _ -> ok
+    end,
+    {noreply, State};
 
 handle_info({mnesia_system_event, {mnesia_overload, Details}}, State) ->
     ?LOG(warning, "Mnesia overload: ~p", [Details]),
@@ -327,11 +348,7 @@ handle_info({autoheal, Msg}, State) ->
     {noreply, autoheal_handle_msg(Msg, State)};
 
 handle_info(heartbeat, State) ->
-    lists:foreach(fun(Node) ->
-                      if Node =/= node() -> cast(Node, {heartbeat, node()});
-                         true            -> ok
-                      end
-                  end, ekka_mnesia:cluster_nodes(all)),
+    lists:foreach(fun heartbeat/1, ekka_mnesia:cluster_nodes(all) -- [node()]),
     %% A monitor reloaded over an existing partition may have lost its retry timer.
     maybe_resume_retry(State#state.partitions),
     {noreply, ensure_heartbeat(State#state{heartbeat = undefined})};
@@ -371,6 +388,57 @@ code_change(_OldVsn, State, _Extra) ->
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
+
+heartbeat(Node) ->
+    case ekka_member_admission:identity(Node) of
+        legacy -> cast(Node, {heartbeat, node()});
+        unknown -> ok;
+        Summary -> cast(Node, {heartbeat, node(), Summary})
+    end.
+
+%% Only a disconnect supersedes the check. Mnesia may merge before it replies.
+validate_partition(Node) ->
+    case lists:member(Node, nodes()) of
+        true -> request_identity(Node);
+        false -> erase(?VALIDATION(Node))
+    end.
+
+request_identity(Node) ->
+    Ref = make_ref(),
+    put(?VALIDATION(Node), Ref),
+    Monitor = self(),
+    spawn(fun() ->
+        Reply = try erpc:call(Node, ekka_member_admission, identity, [node()], ?VALIDATION_TIMEOUT)
+                catch
+                    error:{exception, undef, [{ekka_member_admission, identity, [Self], _} | _]}
+                        when Self =:= node() -> legacy;
+                    _:_ -> unknown
+                end,
+        Monitor ! {partition_identity, Node, Ref, Reply}
+    end).
+
+validated(Node, Ref, Reply, State) ->
+    case ekka_member_admission:check_peer(Node, Reply) of
+        valid ->
+            erase(?VALIDATION(Node)),
+            partition(Node, State);
+        unknown ->
+            log_retry(member_identity_unknown, [Node]),
+            erlang:send_after(?CONFIRM_DELAY, self(), {retry_validation, Node, Ref}),
+            {noreply, State};
+        Result ->
+            erase(?VALIDATION(Node)),
+            ?LOG(warning, "Not reporting partition with ~p: ~p member identity", [Node, Result]),
+            {noreply, State}
+    end.
+
+partition(Node, State = #state{partitions = Partitions}) ->
+    ekka_membership:partition_occurred(Node),
+    NewPartitions = lists:usort([Node | Partitions]),
+    maybe_resume_retry(NewPartitions),
+    %% A fresh Mnesia event can arrive while the same peer is still listed.
+    put(?EPISODE_KEY, make_ref()),
+    {noreply, State#state{partitions = NewPartitions}}.
 
 %% TODO: This function triggers a bug in dialyzer, where it forgets about some record fields.
 -dialyzer({nowarn_function, [ensure_heartbeat/1]}).

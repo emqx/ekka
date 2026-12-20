@@ -370,7 +370,7 @@ handle_call(Req, _From, State) ->
     {reply, ignore, State}.
 
 handle_cast({reconcile_removed_member, Node}, State) ->
-    Deleted = ekka_member_removal:with_lock(Node, fun() ->
+    Deleted = ekka_member_state:with_lock(Node, fun() ->
         case {ekka_removal_worker:outcome(Node), lookup_member(Node)} of
             {{removed, false}, #member{status = down}} -> ets:delete(table(), Node);
             _ -> false
