@@ -100,17 +100,24 @@ classify(Result, Files) ->
 after_delete() ->
     locked(fun() ->
         case files() of
-            {ok, []} ->
-                case read() of
-                    {ok, #{joining := true}} -> ok;
-                    {ok, _} -> delete();
-                    missing -> remember(missing);
-                    Error -> Error
-                end;
-            {ok, Remaining} -> {error, {incomplete_delete, ekka_mnesia:data_dir(), Remaining}};
+            {ok, Remaining} -> after_delete(Remaining, read());
             Error -> Error
         end
     end).
+
+after_delete([], {ok, #{joining := true}}) -> ok;
+after_delete([], {ok, _}) -> delete();
+after_delete([], missing) -> remember(missing);
+after_delete([], Error) -> Error;
+after_delete([?TEMP], {ok, #{joining := false}}) ->
+    %% Stopping the membership service can interrupt a write before rename.
+    Temp = path(?TEMP),
+    case file:delete(Temp) of
+        ok -> delete();
+        {error, Reason} -> {error, {delete_snapshot, Temp, Reason}}
+    end;
+after_delete(Remaining, _) ->
+    {error, {incomplete_delete, ekka_mnesia:data_dir(), Remaining}}.
 
 delete() ->
     Path = path(?SNAPSHOT),

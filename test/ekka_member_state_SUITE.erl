@@ -15,7 +15,8 @@ all() ->
      t_delayed_replica, t_last_survivor, t_offline_replica_returns,
      t_stale_pending_repair, t_snapshot_repair_fields, t_old_table_load, t_reconcile_down, t_unknown_abort,
      t_committed_before_record, t_schema_replay_before_record, t_record_retry_exhausted,
-     t_leave_retry_exhausted, t_online_snapshot_failed, t_leave_snapshot_failed, t_delayed_follower,
+     t_leave_retry_exhausted, t_online_snapshot_failed, t_leave_snapshot_failed,
+     t_interrupted_snapshot_cleanup, t_delayed_follower,
      t_direct_receipt, t_finalizer_missing_receipt, t_finalizer_aborted, t_permanent_receipt_loss,
      t_join_nested_undef, t_duplicate_join_admission, t_join_during_removal,
      t_replacement, t_fresh_discovery, t_join_marker_failed, t_join_before_delete, t_join_after_delete,
@@ -798,6 +799,24 @@ assert_finalized(B, C, Ref, Id) ->
     ?assertEqual(1, erpc:call(C, meck, num_calls, [ekka_mnesia, delete_schema, []])),
     ?assertEqual(removed, erpc:call(B, ekka_member_state, attempt_result, [C, Ref, Id])),
     ?assertNotMatch({ok, #{cluster_id := Id}}, erpc:call(C, ekka_member_snapshot, read, [])).
+
+t_interrupted_snapshot_cleanup(Config) ->
+    [B, C] = proplists:get_value(nodes, Config),
+    Temp = filename:join(erpc:call(C, ekka_mnesia, data_dir, []), "ekka_member_snapshot.tmp"),
+    %% Model a snapshot writer stopped after opening the temporary file.
+    ok = erpc:call(C, ekka, callback, [prepare, fun(leave) ->
+        ok = application:stop(ekka),
+        file:write_file(Temp, <<"partial">>)
+    end]),
+    ok = erpc:call(C, ekka, callback, [reboot, fun() ->
+        fresh = ekka_member_snapshot:inspect(),
+        ekka:start()
+    end]),
+    {B, C} = replacement(Config),
+    ?assertEqual(removed, phase(B, C)),
+    Id = cookie(C),
+    ?assertMatch({ok, #{cluster_id := Id, local_generation := 1, joining := false}},
+                 erpc:call(C, ekka_member_snapshot, read, [])).
 
 t_online_snapshot_failed(Config) -> snapshot_failed(force, Config).
 t_leave_snapshot_failed(Config) -> snapshot_failed(leave, Config).
