@@ -2,6 +2,8 @@
 
 -export([start/2, init/2, prepare/1, finish/2]).
 
+-define(RECHECK_MS, 5000).
+
 start(Owner, Contacts) -> proc_lib:start(?MODULE, init, [Owner, Contacts]).
 
 init({Worker, Guard, Cookie, Attempt}, Contacts) ->
@@ -17,7 +19,7 @@ init({Worker, Guard, Cookie, Attempt}, Contacts) ->
                 Error -> Error
             end,
             Guard ! {Ref, Stopped},
-            wait(Worker, Monitor, {Contacts, Cookie, Attempt}, Result =:= ok);
+            wait({Worker, Contacts, Cookie, Attempt}, Monitor, Result =:= ok, [], infinity);
         {'DOWN', Monitor, process, Worker, _} -> ok
     end.
 
@@ -54,37 +56,62 @@ request(Pid, Msg) ->
         {'DOWN', Ref, process, Pid, Why} -> {error, {finalizer_down, Why}}
     end.
 
-wait(Worker, Monitor, {_, Cookie, Attempt} = Recovery, Prepared) ->
+wait({Worker, _, Cookie, Attempt} = Recovery, Monitor, Prepared, Decisions, Timeout) ->
     receive
         {{finish, {N, Cookie, Attempt, Outcome}}, Worker, Ref}
           when N =:= node(), (Outcome =:= removed orelse Outcome =:= aborted) ->
-            Result = complete(Cookie, Attempt, Outcome, Prepared),
-            Worker ! {Ref, Result};
+            case lists:usort([Outcome | Decisions]) of
+                [Outcome] ->
+                    Result = complete(Cookie, Attempt, Outcome, Prepared),
+                    Worker ! {Ref, Result};
+                Conflict ->
+                    Worker ! {Ref, {error, conflicting_removal_receipts}},
+                    warn_pending(Cookie, Attempt, Conflict, []),
+                    wait(Recovery, Monitor, Prepared, Conflict, ?RECHECK_MS)
+            end;
         {{finish, _}, From, Ref} ->
             From ! {Ref, {error, mismatched_removal}},
-            wait(Worker, Monitor, Recovery, Prepared);
+            wait(Recovery, Monitor, Prepared, Decisions, Timeout);
         {'DOWN', Monitor, process, Worker, _} when Prepared ->
             recover(Recovery);
         {'DOWN', Monitor, process, Worker, _} -> ok
+    after Timeout ->
+        case Decisions of
+            [Decision] -> complete(Cookie, Attempt, Decision, Prepared);
+            _ -> recover(Recovery)
+        end
     end.
 
-recover({Contacts, Cookie, Attempt} = Recovery) ->
+recover({_, Contacts, Cookie, Attempt} = Recovery) ->
     Replies = erpc:multicall(Contacts, ekka_member_state, attempt_result,
                              [node(), Attempt, Cookie], 5000),
-    case lists:usort([R || {ok, R} <- Replies, R =:= removed orelse R =:= aborted]) of
-        [Result] ->
-            complete(Cookie, Attempt, Result, true);
+    Decisions = lists:usort([R || {ok, R} <- Replies, R =:= removed orelse R =:= aborted]),
+    %% A disconnected worker can reconnect and send its receipt even during the query.
+    Timeout = case Decisions of
+        [_] -> 0;
         _ ->
             Missing = [N || {N, {Class, _}} <- lists:zip(Contacts, Replies), Class =/= ok],
             warn_pending(Cookie, Attempt, [R || {ok, R} <- Replies], Missing),
-            timer:sleep(5000),
-            recover(Recovery)
-    end.
+            ?RECHECK_MS
+    end,
+    wait(Recovery, undefined, true, Decisions, Timeout).
 
 complete(Cookie, Attempt, Result, Prepared) ->
     logger:notice("Removal receipt: cluster=~p target=~p coordinator=~p attempt=~p result=~p prepared=~p",
                   [Cookie, node(), node(Attempt), Attempt, Result, Prepared]),
-    finalize(Result, Prepared).
+    case {Result, Prepared} of
+        {_, false} -> ok;
+        {aborted, true} -> with_operation(fun ekka_cluster:reboot/0);
+        {removed, true} ->
+            case cleanup() of
+                ok -> with_operation(fun ekka_cluster:reboot/0);
+                {error, Reason} = Error ->
+                    logger:error("Removal cleanup failed: cluster=~p target=~p coordinator=~p "
+                                 "attempt=~p directory=~ts reason=~p",
+                                 [Cookie, node(), node(Attempt), Attempt, ekka_mnesia:data_dir(), Reason]),
+                    Error
+            end
+    end.
 
 warn_pending(Cookie, Attempt, Replies, Missing) ->
     Now = erlang:monotonic_time(second),
@@ -97,9 +124,7 @@ warn_pending(Cookie, Attempt, Replies, Missing) ->
                            "replies=~p unavailable=~p", [Cookie, node(), node(Attempt), Attempt, Replies, Missing])
     end.
 
-finalize(_, false) -> ok;
-finalize(aborted, true) -> with_operation(fun ekka_cluster:reboot/0);
-finalize(removed, true) ->
+cleanup() ->
     Result = ekka_mnesia:guarded(node(), [], fun() ->
         with_operation(fun() ->
             case mnesia:system_info(is_running) of
@@ -109,10 +134,10 @@ finalize(removed, true) ->
         end)
     end),
     case Result of
-        ok -> with_operation(fun ekka_cluster:reboot/0);
+        ok -> ok;
         {error, Reason} ->
             case ekka_mnesia:transient_refusal(Reason) of
-                true -> timer:sleep(1000), finalize(removed, true);
+                true -> timer:sleep(1000), cleanup();
                 false -> Result
             end
     end.

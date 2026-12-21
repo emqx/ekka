@@ -105,6 +105,49 @@ t_busy_retries(_) ->
         wait_removed(Peer)
     end).
 
+t_committed_snapshot_failure(_) ->
+    committed_warning(snapshot, "Removal committed", "snapshot").
+
+t_unconfirmed_decision(_) ->
+    committed_warning(decision, "Schema copy removed", "unconfirmed").
+
+committed_warning(Fault, Prefix, Detail) ->
+    B = isolated_member(clean_coordinator),
+    C = isolated_member(clean_target),
+    Test = self(),
+    try
+        ok = erpc:call(C, ekka, join, [B]),
+        case Fault of
+            snapshot ->
+                Dir = erpc:call(B, ekka_mnesia, data_dir, []),
+                ok = file:make_dir(filename:join(Dir, "ekka_member_snapshot.tmp"));
+            decision ->
+                ekka_member_state_SUITE:join_hook(B, ekka_member_state, finish,
+                    fun(_, _, _) -> {error, injected} end)
+        end,
+        Filter = fun
+            (#{msg := {"Ekka(Autoclean): " ++ Fmt, Args}}, _) ->
+                Test ! {warning, lists:flatten(io_lib:format(Fmt, Args))}, ignore;
+            (_, _) -> ignore
+        end,
+        ok = erpc:call(B, logger, add_primary_filter, [?MODULE, {Filter, undefined}]),
+        ok = ekka_member_state_SUITE:stop_clean(C),
+        receive
+            {warning, Text} ->
+                ?assertEqual(false, erpc:call(B, ekka_member_state, member, [C])),
+                Expected = case Fault of snapshot -> removed; decision -> pending end,
+                ?assertEqual(Expected, ekka_member_state_SUITE:phase(B, C)),
+                ?assert(lists:prefix(Prefix, Text)),
+                ?assert(string:find(Text, atom_to_list(C)) =/= nomatch),
+                ?assert(string:find(Text, Detail) =/= nomatch),
+                ?assertEqual(nomatch, string:find(Text, "kept"))
+        after 12000 -> error(no_autoclean_warning)
+        end
+    after
+        ekka_ct:stop_slave(C),
+        ekka_ct:stop_slave(B)
+    end.
+
 t_mutual_removal(_) ->
     A = isolated_member(clean_a),
     B = isolated_member(clean_b),

@@ -160,14 +160,46 @@ t_read_denied(Config) ->
     ok = ?HELPER:stop_clean(C),
     {ok, Original} = file:read_file(Path),
     C = ?HELPER:restart_vm(C),
+    deny_read(C, Path),
+    ?assertEqual({read_snapshot, Path, eacces}, reject_start(C, no)),
+    ?assertEqual({ok, Original}, file:read_file(Path)),
+    ?assert(filelib:is_file(filename:join(Dir, "schema.DAT"))).
+
+deny_read(C, Path) ->
     ok = erpc:call(C, meck, new, [file, [unstick, passthrough, no_link]]),
     ok = erpc:call(C, meck, expect, [file, read_file, fun
         (File) when File =:= Path -> {error, eacces};
         (File) -> meck:passthrough([File])
-    end]),
-    ?assertEqual({read_snapshot, Path, eacces}, reject_start(C, no)),
-    ?assertEqual({ok, Original}, file:read_file(Path)),
-    ?assert(filelib:is_file(filename:join(Dir, "schema.DAT"))).
+    end]).
+
+t_expired_during_read_failure(Config) ->
+    [A, C] = proplists:get_value(nodes, Config),
+    expired_during_read_failure(A, removed, 2, event),
+    expired_during_read_failure(C, active, 3, periodic).
+
+expired_during_read_failure(N, State, Generation, Mode) ->
+    Id = ?HELPER:cookie(N),
+    Path = file(dir(N)),
+    {ok, Original} = file:read_file(Path),
+    watch_start(N),
+    deny_read(N, Path),
+    ?assertEqual({error, {read_snapshot, Path, eacces}}, erpc:call(N, ?STATE, sync, [periodic])),
+    ?assertEqual(ok, erpc:call(N, ?GATE, status, [])),
+    true = monitor_node(N, true),
+    Row = {?STATE, N, State, Generation, undefined, #{}},
+    case Mode of
+        event -> ok = erpc:call(N, mnesia, dirty_write, [Row]);
+        periodic ->
+            %% A table reload need not deliver a row event.
+            true = erpc:call(N, ets, insert, [?STATE, Row]),
+            gen_server:cast({?STATE, N}, reconcile)
+    end,
+    receive
+        {stopped_mnesia, N, yes, no, {error, {member_rejected, {expired, Id, 1, {State, Generation}}}}} ->
+            down(N)
+    after 5000 -> error({not_rejected, Mode})
+    end,
+    ?assertEqual({ok, Original}, file:read_file(Path)).
 
 t_corrupt_and_orphan(Config) ->
     [_, C] = proplists:get_value(nodes, Config),

@@ -177,12 +177,12 @@ maintain() ->
 sync(Mode) ->
     try
         Id = mnesia:table_info(schema, cookie),
-        case {read_rows(Mode), ekka_member_snapshot:read()} of
-            {{ok, Rows}, {ok, #{cluster_id := Id, joining := false, local_generation := Grant,
-                               members := Saved}}} ->
+        %% A disk fault must not mask expiry of an already verified local identity.
+        case {read_rows(Mode), ekka_member_snapshot:cached()} of
+            {{ok, Rows}, {ok, #{cluster_id := Id, joining := false, local_generation := Grant}}} ->
                 Table = maps:from_list([{N, R} || #ekka_member_state{node = N} = R <- Rows]),
                 case ekka_member_admission:observe(Id, Grant, decision(maps:get(node(), Table, undefined))) of
-                    ok -> compare_members(Mode, Id, Table, Saved);
+                    ok -> sync_snapshot(Mode, Id, Grant, Table);
                     Error -> Error
                 end;
             {{error, _} = Error, _} -> Error;
@@ -190,6 +190,14 @@ sync(Mode) ->
             _ -> {error, member_identity_unavailable}
         end
     catch exit:{aborted, Reason} -> {error, Reason}
+    end.
+
+sync_snapshot(Mode, Id, Grant, Table) ->
+    case ekka_member_snapshot:read() of
+        {ok, #{cluster_id := Id, joining := false, local_generation := Grant, members := Saved}} ->
+            compare_members(Mode, Id, Table, Saved);
+        {error, _} = Error -> Error;
+        _ -> {error, member_identity_unavailable}
     end.
 
 read_rows({event, N}) ->

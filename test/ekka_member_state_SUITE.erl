@@ -17,7 +17,8 @@ all() ->
      t_committed_before_record, t_schema_replay_before_record, t_record_retry_exhausted,
      t_leave_retry_exhausted, t_online_snapshot_failed, t_leave_snapshot_failed,
      t_interrupted_snapshot_cleanup, t_delayed_follower,
-     t_direct_receipt, t_finalizer_missing_receipt, t_finalizer_aborted, t_permanent_receipt_loss,
+     t_direct_receipt, t_reconnected_worker, t_conflicting_notification, t_recovery_cleanup_failed,
+     t_finalizer_missing_receipt, t_finalizer_aborted, t_permanent_receipt_loss,
      t_join_nested_undef, t_duplicate_join_admission, t_join_during_removal,
      t_replacement, t_fresh_discovery, t_join_marker_failed, t_join_before_delete, t_join_after_delete,
      t_join_ram_copy, t_join_disc_copy, t_join_target_snapshot_failed, t_join_local_snapshot_failed,
@@ -1436,6 +1437,106 @@ t_direct_receipt(Config) ->
             assert_finalized(B, C, Ref, Cookie)
     after 10000 -> ct:fail(no_finalizer)
     end.
+
+pause_notification(B, C) ->
+    Test = self(),
+    join_hook(B, ekka_leave_finalizer, finish, fun(Pid, {N, Id, _, removed} = Receipt) ->
+        Test ! {notification, self(), Pid, Receipt},
+        receive
+            wrong_attempt ->
+                {error, mismatched_removal} = meck:passthrough([Pid, {N, Id, make_ref(), removed}]),
+                Test ! rejected,
+                receive proceed -> ok after 10000 -> error(no_notification_release) end;
+            proceed -> ok
+        after 30000 -> error(no_notification_release)
+        end,
+        meck:passthrough([Pid, Receipt])
+    end),
+    Cmd = erpc:send_request(B, ekka, force_leave, [C]),
+    receive
+        {notification, Worker, Pid, {C, Id, Ref, removed}} -> {Cmd, Worker, Pid, Id, Ref}
+    after 10000 -> ct:fail(no_notification)
+    end.
+
+t_reconnected_worker(Config) ->
+    [B, C] = proplists:get_value(nodes, Config),
+    File = watch_deletion(B, C),
+    {Cmd, Worker, Pid, Id, Ref} = pause_notification(B, C),
+    %% Repair restores the decision, but not this attempt's receipt.
+    maintain(B),
+    Tab = ekka_member_state,
+    ok = erpc:call(B, mnesia, dirty_write, [{Tab, C, active, 1, undefined, #{}}]),
+    await(fun() -> erpc:call(B, Tab, lookup, [C]) =:= {ok, {Tab, C, removed, 2, undefined, #{}}} end),
+    Test = self(),
+    join_hook(B, Tab, attempt_result, fun(N, R, Cookie) ->
+        Result = meck:passthrough([N, R, Cookie]),
+        Test ! {query, N, R, Cookie, Result},
+        Result
+    end),
+    true = erpc:call(B, erlang, disconnect_node, [C]),
+    receive {query, C, Ref, Id, unknown} -> ok after 12000 -> ct:fail(no_query) end,
+    %% The right receipt from another process is insufficient.
+    ?assertEqual({error, mismatched_removal},
+                 erpc:call(C, ekka_leave_finalizer, finish, [Pid, {C, Id, Ref, removed}], 5000)),
+    Worker ! wrong_attempt,
+    receive rejected -> ok after 5000 -> ct:fail(wrong_attempt) end,
+    assert_preserved(C, File),
+    Worker ! proceed,
+    ?assertEqual({response, ok}, erpc:wait_response(Cmd, 10000)),
+    receive {deleting, {Tab, C, removed, 2, undefined, _}, true, no} -> ok
+    after 5000 -> ct:fail(no_delete)
+    end,
+    ?assertEqual(1, erpc:call(C, meck, num_calls, [ekka_mnesia, delete_schema, []])),
+    ?assertEqual([C], erpc:call(C, ekka_mnesia, cluster_nodes, [all])),
+    ?assertNotEqual(Id, cookie(C)).
+
+t_conflicting_notification(Config) ->
+    [B, C] = proplists:get_value(nodes, Config),
+    File = watch_deletion(B, C),
+    {Cmd, Worker, Pid, Id, Ref} = pause_notification(B, C),
+    Test = self(),
+    join_hook(B, ekka_member_state, attempt_result, fun(N, R, Cookie) ->
+        Test ! {query, N, R, Cookie, self()},
+        receive conflict -> aborted after 3000 -> unknown end
+    end),
+    true = erpc:call(B, erlang, disconnect_node, [C]),
+    Query = receive {query, C, Ref, Id, Q} -> Q after 12000 -> ct:fail(no_query) end,
+    Worker ! proceed,
+    await(fun() ->
+        {messages, Messages} = erpc:call(C, erlang, process_info, [Pid, messages]),
+        lists:keymember({finish, {C, Id, Ref, removed}}, 1, Messages)
+    end, 20),
+    Query ! conflict,
+    ?assertEqual({response, {error, {removed, ok, {error, conflicting_removal_receipts}}}},
+                 erpc:wait_response(Cmd, 5000)),
+    assert_preserved(C, File),
+    ?assert(erpc:call(C, erlang, is_process_alive, [Pid])).
+
+t_recovery_cleanup_failed(Config) ->
+    [B, C] = proplists:get_value(nodes, Config),
+    File = watch_deletion(B, C),
+    {Cmd, Worker, Pid, Id, Ref} = pause_notification(B, C),
+    Dir = filename:dirname(File),
+    Leftover = filename:join(Dir, "leftover.data"),
+    ok = file:write_file(Leftover, <<"keep">>),
+    Test = self(),
+    Filter = fun
+        (#{level := error, msg := {"Removal cleanup failed" ++ _, Args}}, _) ->
+            Test ! {failure, Args}, ignore;
+        (_, _) -> ignore
+    end,
+    ok = erpc:call(C, logger, add_primary_filter, [?MODULE, {Filter, undefined}]),
+    Monitor = monitor(process, Pid),
+    exit(Worker, kill),
+    ?assertMatch({response, {error, {removal_interrupted, _}}}, erpc:wait_response(Cmd, 5000)),
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok after 10000 -> ct:fail(no_exit) end,
+    receive
+        {failure, [Id, C, B, Ref, Dir, {incomplete_delete, Dir, ["leftover.data"]}]} -> ok
+    after 1000 -> ct:fail(no_cleanup_error)
+    end,
+    ?assertEqual({ok, <<"keep">>}, file:read_file(Leftover)),
+    ?assertEqual(no, erpc:call(C, mnesia, system_info, [is_running])),
+    ?assertEqual(1, erpc:call(C, meck, num_calls, [ekka_mnesia, delete_schema, []])).
 
 t_finalizer_missing_receipt(Config) -> lost_receipt(removed, restore, Config).
 t_finalizer_aborted(Config) -> lost_receipt(aborted, restore, Config).
