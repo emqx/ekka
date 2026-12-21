@@ -13,7 +13,8 @@ init({Worker, Guard, Cookie, Attempt}, Contacts) ->
     proc_lib:init_ack({ok, self()}),
     receive
         {prepare, Guard, Ref} ->
-            Result = with_operation(fun() -> prepare_cluster(node(Worker), Cookie, Attempt) end),
+            Prepare = fun() -> prepare_cluster(node(Worker), Cookie, Attempt) end,
+            Result = with_operation({prepare, Prepare}),
             Stopped = case Result of
                 ok -> ekka_mnesia:ensure_stopped();
                 Error -> Error
@@ -142,9 +143,13 @@ cleanup() ->
             end
     end.
 
-with_operation(Fun) ->
+with_operation(Operation) ->
     case ekka:callback(leave_operation) of
-        {ok, Guard} -> Guard(Fun);
-        undefined when Fun =:= capture -> ok;
-        undefined -> Fun()
+        {ok, Guard} -> Guard(Operation);
+        undefined ->
+            case Operation of
+                capture -> ok;
+                {prepare, Prepare} -> Prepare();
+                Action -> Action()
+            end
     end.

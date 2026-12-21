@@ -172,6 +172,37 @@ deny_read(C, Path) ->
         (File) -> meck:passthrough([File])
     end]).
 
+t_expiry_during_shutdown(Config) ->
+    [_, C] = proplists:get_value(nodes, Config),
+    Test = self(),
+    Dir = dir(C),
+    ok = erpc:call(C, ekka, callback, [invalidated, fun() ->
+        Test ! {stopping, self()},
+        receive stop -> ok after 15000 -> error(stop_timeout) end
+    end]),
+    ?HELPER:join_hook(C, ?SNAP, observe, fun(Id, Updates) ->
+        case maps:get(node(), Updates, undefined) of
+            {removed, 2} ->
+                Test ! {saving, self()},
+                receive save -> ok after 10000 -> error(save_timeout) end;
+            _ -> ok
+        end,
+        meck:passthrough([Id, Updates])
+    end),
+    true = monitor_node(C, true),
+    ok = erpc:call(C, mnesia, dirty_write, [{?STATE, C, removed, 2, undefined, #{}}]),
+    Writer = receive {saving, W} -> W after 5000 -> error(no_write) end,
+    Stopper = receive {stopping, S} -> S after 5000 -> error(no_stopper) end,
+    Pending = erpc:send_request(C, ?GATE, await_evidence, []),
+    ?assertEqual(no_response, erpc:wait_response(Pending, 200)),
+    Writer ! save,
+    ?assertEqual({response, ok}, erpc:wait_response(Pending, 5000)),
+    ?assertMatch(#{members := #{C := {removed, 2}}}, saved(Dir)),
+    ok = erpc:call(C, ekka, stop, []),
+    ?assert(erpc:call(C, erlang, is_process_alive, [Stopper])),
+    Stopper ! stop,
+    down(C).
+
 t_expired_during_read_failure(Config) ->
     [A, C] = proplists:get_value(nodes, Config),
     expired_during_read_failure(A, removed, 2, event),

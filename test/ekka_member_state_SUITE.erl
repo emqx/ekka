@@ -11,7 +11,7 @@ all() ->
      t_member_state_identity, t_single_member_row,
      t_registration_order, t_retained_copy, t_copy_before_removal, t_aborted_online, t_repeated_removal_aborted,
      t_repeated_abort_initiator_down, t_detached_schema,
-     t_independent_caller, t_online_guard_worker, t_offline_leaving_event, t_rolling_activation, t_join_legacy_cluster,
+     t_independent_caller, t_online_guard_worker, t_prepare_busy, t_offline_leaving_event, t_rolling_activation, t_join_legacy_cluster,
      t_delayed_replica, t_last_survivor, t_offline_replica_returns,
      t_stale_pending_repair, t_snapshot_repair_fields, t_old_table_load, t_reconcile_down, t_unknown_abort,
      t_committed_before_record, t_schema_replay_before_record, t_record_retry_exhausted,
@@ -130,6 +130,21 @@ t_online_guard_worker(Config) ->
     ?assertEqual(removed, phase(B,C)),
     ?assertEqual([C], erpc:call(C, ekka_mnesia, cluster_nodes, [all])),
     ?assert(ekka:is_running(C, ekka)).
+
+t_prepare_busy(Config) ->
+    [A, C] = proplists:get_value(nodes, Config),
+    Guard = fun
+        (capture) -> ok;
+        ({prepare, Action}) when is_function(Action, 0) -> {error, restart_busy};
+        (_) -> error(unexpected_finalization)
+    end,
+    ok = erpc:call(C, ekka, callback, [leave_operation, Guard]),
+    ?assertEqual({error, restart_busy}, erpc:call(A, ekka, force_leave, [C], 5000)),
+    ?assertMatch({ok, {ekka_member_state, C, active, 1, {_, aborted}, _}},
+                 erpc:call(A, ekka_member_state, lookup, [C])),
+    ?assertEqual(none, phase(C, C)),
+    ?assert(ekka:is_running(C, ekka)),
+    ?assert(lists:member(C, erpc:call(A, mnesia, system_info, [running_db_nodes]))).
 
 guard_in_worker(Node, Targets, Action) ->
     {Pid, Ref} = spawn_monitor(fun() -> exit({guard_result, guard(Node, Targets, Action)}) end),

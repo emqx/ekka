@@ -1,6 +1,6 @@
 -module(ekka_member_admission).
 
--export([precheck/0, precheck/1, postcheck/0, status/0, evidence/2, observe/3, current/1]).
+-export([precheck/0, precheck/1, postcheck/0, status/0, await_evidence/0, evidence/2, observe/3, current/1]).
 -export([identity/1, check_peer/2]).
 
 -define(REJECTED, {?MODULE, rejected}).
@@ -194,23 +194,29 @@ reconcile(Grant) ->
         {error, Reason} -> {wait, Reason}
     end.
 
+%% A concurrent permanent start must not tear down the writer on rejection.
+await_evidence() ->
+    with_rejection_lock(fun() -> ok end).
+
+with_rejection_lock(Fun) ->
+    global:trans({?REJECTED, self()}, Fun, [node()]).
+
 reject(Reason) ->
-    global:trans({?REJECTED, self()}, fun() ->
+    with_rejection_lock(fun() ->
         case status() of
             ok ->
                 Error = {error, {member_rejected, Reason}},
                 persistent_term:put(?REJECTED, Error),
                 logger:critical("Member ~p refused: ~p. Preserving ~ts and exiting",
                                 [node(), Reason, ekka_mnesia:data_dir()]),
-                %% Stop accepting clients even if local I/O stalls. A permanent application
-                %% start must finish saving the evidence before it returns an error to OTP.
+                %% Stop accepting clients even if local I/O stalls.
                 Writer = self(),
                 Stopper = spawn(fun() -> shutdown(Writer) end),
                 try save_evidence(Reason) after Stopper ! {saved, Writer} end,
                 Error;
             Error -> Error
         end
-    end, [node()]).
+    end).
 
 save_evidence({expired, Id, _, D}) ->
     case ekka_member_snapshot:observe(Id, #{node() => D}) of
@@ -222,6 +228,8 @@ save_evidence({expired, Id, _, D}) ->
 save_evidence(_) -> ok.
 
 shutdown(Writer) ->
+    %% Autoheal can stop the application that spawned us while we wait for EMQX.
+    true = group_leader(whereis(init), self()),
     Ref = monitor(process, Writer),
     try
         case ekka:callback(invalidated) of
