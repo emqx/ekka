@@ -559,7 +559,7 @@ handle_report_result(Leader, EventRef, Partitions, Result) ->
         {error, not_leader} ->
             schedule_retry(Partitions, {not_leader, Leader});
         {error, disabled} ->
-            schedule_retry(Partitions, autoheal_disabled);
+            schedule_retry(Partitions, {autoheal_disabled, Leader});
         {badrpc, {'EXIT', {undef, [{?MODULE, report_partition, _, _} | _]}}} ->
             Generation = case ekka_membership:lookup_member(Leader) of
                              #member{guid = G} -> G;
@@ -627,7 +627,7 @@ log_retry(LogKey, Reason, Partitions) ->
             end,
             ?LOG(Level, "event=autoheal_report node=~p leader=~p partitions=~0p "
                  "result=waiting reason=~p retry_interval_ms=~p ~s ~0p (~0P); retrying",
-                 [node(), Leader, Partitions, Cause, ?CONFIRM_DELAY, Text, Partitions, Reason, 5])
+                 [node(), Leader, Partitions, Cause, ?CONFIRM_DELAY, Text, Partitions, Reason, 7])
     end.
 
 %% Retries are tracked in the process dictionary so that #state{} keeps its shape:

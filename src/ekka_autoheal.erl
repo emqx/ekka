@@ -191,6 +191,12 @@ handle_msg({worker_failed, _Pid, _Reason}, Autoheal) ->
 handle_msg({'EXIT', Pid, {dispatch_result, Result}}, Autoheal = #autoheal{proc = Pid}) ->
     _ = take_worker(),
     after_dispatch(Result, Autoheal#autoheal{proc = undefined});
+handle_msg({handoff_wait, To, Targets, Time, Elapsed}, Autoheal) ->
+    case log_wait({?MODULE, handoff_wait}, {To, Targets}) of
+        true -> emit_dispatch(handoff, To, Targets, Time, Elapsed, waiting, monitor_not_ready);
+        false -> ok
+    end,
+    Autoheal;
 handle_msg({retry_forward, Leader, Reports, Reason}, Autoheal) ->
     case log_wait({?MODULE, dispatch_wait}, {Leader, Reports, Reason}) of
         true ->
@@ -416,9 +422,10 @@ after_dispatch({retry_reported, [], Reports, Delay}, Autoheal) ->
 after_dispatch({retry_reported, Candidates, Reports, Delay}, Autoheal) ->
     start_reported_heal(Candidates, Reports, Delay, Autoheal);
 after_dispatch(ok, Autoheal) ->
-    erase({?MODULE, dispatch_wait}),
+    clear_dispatch_wait(),
     resume_after_heal(Autoheal);
 after_dispatch(unknown, Autoheal) ->
+    clear_dispatch_wait(),
     drop_pending("the dispatch outcome is unknown"),
     cancel_planner(Autoheal).
 
@@ -589,12 +596,16 @@ accept_retained_reports(Reports, Receipt) when is_list(Reports) ->
     end.
 
 heal_reported_nodes([], _Delay, Autoheal) ->
+    clear_dispatch_wait(),
+    ?LOG(warning, "event=autoheal_dispatch node=~p kind=recheck targets=[] result=no_targets "
+         "reason=complete_view", [node()]),
     Autoheal;
 heal_reported_nodes(Reports, Delay, Autoheal) ->
     Running = ekka_mnesia:running_nodes(),
     Targets = [Node || Node <- Reports, lists:member(Node, Running)],
     case Targets of
         [] ->
+            clear_dispatch_wait(),
             ?LOG(warning, "event=autoheal_dispatch node=~p kind=reported targets=[] result=no_targets "
                  "reason=reporters_not_running Retained reporters are no longer running; "
                  "no heal is needed: ~0p", [node(), Reports]),
@@ -610,6 +621,7 @@ start_reported_heal([], Reports, Delay, Autoheal) ->
     Peers = Reports -- [node()],
     case Peers of
         [] ->
+            clear_dispatch_wait(),
             ?LOG(error, "event=autoheal_dispatch node=~p kind=handoff targets=~0p result=failed "
                  "reason=no_peer No peer is available to take over this node's restart", [node(), Reports]),
             Autoheal;
@@ -730,22 +742,27 @@ log_dispatch_wait(Reason, Targets) ->
         false -> ok
     end.
 
+clear_dispatch_wait() ->
+    erase({?MODULE, dispatch_wait}),
+    erase({?MODULE, handoff_wait}).
+
+%% Each dispatch runs in a new process. Only the monitor can suppress repeated waits.
+log_dispatch(handoff, To, Targets, {Time, Start}, waiting, monitor_not_ready) ->
+    send_to_monitor({handoff_wait, To, Targets, Time, now_ms() - Start});
 log_dispatch(Kind, To, Targets, {Time, Start}, Result, Reason) ->
-    Key = {Kind, To, Targets, Reason},
-    case Result =/= waiting orelse log_wait({?MODULE, dispatch_wait}, Key) of
-        false -> ok;
-        true ->
-            {Level, Text} = case {Kind, Result} of
-                {partition, unconfirmed} ->
-                    {critical, " Unconfirmed heal; waiting for a new partition event"};
-                {handoff, unconfirmed} ->
-                    {critical, " Unconfirmed autoheal handoff. Waiting for a new partition event."};
-                _ -> {warning, ""}
-            end,
-            ?LOG(Level, "event=autoheal_dispatch node=~p kind=~p to=~p targets=~0p result=~p "
-                 "reason=~p started_at_us=~p elapsed_ms=~p~s",
-                 [node(), Kind, To, Targets, Result, reason(Reason), Time, now_ms() - Start, Text])
-    end.
+    emit_dispatch(Kind, To, Targets, Time, now_ms() - Start, Result, Reason).
+
+emit_dispatch(Kind, To, Targets, Time, Elapsed, Result, Reason) ->
+    {Level, Text} = case {Kind, Result} of
+        {partition, unconfirmed} ->
+            {critical, " Unconfirmed heal; waiting for a new partition event"};
+        {handoff, unconfirmed} ->
+            {critical, " Unconfirmed autoheal handoff. Waiting for a new partition event."};
+        _ -> {warning, ""}
+    end,
+    ?LOG(Level, "event=autoheal_dispatch node=~p kind=~p to=~p targets=~0p result=~p "
+         "reason=~p started_at_us=~p elapsed_ms=~p~s",
+         [node(), Kind, To, Targets, Result, reason(Reason), Time, Elapsed, Text]).
 
 pick_coordinator(Candidates) ->
     case lists:member(node(), Candidates) of
@@ -1123,7 +1140,7 @@ cancel_planner(Autoheal) ->
     Autoheal#autoheal{timer = undefined}.
 
 start_worker(Kind, Targets, Fun) ->
-    erase({?MODULE, dispatch_wait}),
+    clear_dispatch_wait(),
     Id = erlang:unique_integer([positive]),
     Context = {Id, Kind, Targets, now_ms()},
     put(?WORKER_LOG, Context),
