@@ -106,14 +106,25 @@ t_data_plan_heals_retained_reporters(_Config) ->
 
 t_legacy_listener_retry_continues_handoff(_Config) ->
     Test = self(),
-    Setup = fun([_, B, _]) ->
+    Setup = fun([A, B, _]) ->
+        ok = watch_recovery_logs(A),
         ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
             Test ! {heal_called, node()},
             {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
         end])
     end,
     with_reported_heal([ah_old1, ah_old2, ah_old3], fun complete_view/2, 3, Setup,
-        fun([A, B, C]) -> expect_heals([C, B, C, A]) end).
+        fun([A, B, C]) ->
+            expect_heals([C, B, C, A]),
+            %% The filter was installed during the first RPC.
+            expect_finish(autoheal_rpc, [{target, C}, {result, membership_confirmed}]),
+            expect_finish(autoheal_worker, [{kind, partition}, {result, done}]),
+            Id = expect_worker(A, handoff, [B, C]),
+            expect_rpc(Id, B, 1, membership_confirmed, listener_start_retrying),
+            expect_rpc(Id, C, 1, membership_confirmed, none),
+            expect_event(autoheal_dispatch, [{kind, handoff}, {to, C}, {targets, [A]}, {result, accepted}]),
+            expect_finish(autoheal_worker, [{run_id, Id}, {result, handed_off}])
+        end).
 
 t_unconfirmed_reporter_stops_batch(_Config) ->
     Test = self(),
@@ -189,7 +200,8 @@ t_all_reporters_handoff(_Config) ->
 
 t_reported_heal_retries_guard_refusal_in_complete_view(_Config) ->
     Test = self(),
-    Setup = fun([N1, _N2, _N3]) ->
+    Setup = fun([N1, _N2, N3]) ->
+        ok = watch_recovery_logs(N3),
         ok = rpc:call(N1, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
             Test ! {heal_called, node()},
             case persistent_term:get({?MODULE, refused_once}, false) of
@@ -202,7 +214,14 @@ t_reported_heal_retries_guard_refusal_in_complete_view(_Config) ->
         end])
     end,
     with_reported_heal([ah_refused1, ah_refused2, ah_refused3], fun complete_view/2, 2, Setup,
-                       fun([N1, N2, N3]) -> expect_heals([N3, N1, N2, N1]) end).
+        fun([N1, N2, N3]) ->
+            expect_heals([N3, N1, N2, N1]),
+            Id = expect_worker(N3, reported, [N1, N2]),
+            expect_rpc(Id, N1, 1, refused, busy),
+            expect_rpc(Id, N2, 1, membership_confirmed, none),
+            expect_rpc(Id, N1, 2, membership_confirmed, none),
+            expect_finish(autoheal_worker, [{run_id, Id}, {result, done}])
+        end).
 
 t_replans_report_from_already_healed_target(_Config) ->
     Test = self(),
@@ -545,6 +564,79 @@ single_peer_heal_failure(Names, Heal, Reason) ->
         expect_heals([])
     end).
 
+t_heal_worker_log(_Config) ->
+    Test = self(),
+    with_heal_cluster([log_a, log_b, log_c], fun complete_view/2, fun([A, B, C]) ->
+        ok = watch_recovery_logs(A),
+        mock_heal(B, Test, fun(_) -> ok end),
+        mock_heal(C, Test, fun(_) -> {badrpc, timeout} end),
+        ok = ekka_node_monitor:cast(A, {heal_cluster, [B, C], []}),
+        Id = expect_worker(A, partition, [B, C]),
+        expect_rpc(Id, B, 1, membership_confirmed, none),
+        expect_rpc(Id, C, 1, unconfirmed, timeout),
+        expect_finish(autoheal_worker, [{run_id, Id}, {result, failed}, {reason, timeout}]),
+        expect_heal_calls([B, C])
+    end).
+
+t_heal_replanned_log(_Config) ->
+    Test = self(),
+    with_heal_cluster([replan_log_a, replan_log_b], fun complete_view/2, fun([A, B]) ->
+        ok = watch_recovery_logs(A),
+        mock_heal(B, Test, fun(_) -> {error, {guard_refused, busy}} end),
+        ok = ekka_node_monitor:cast(A, {heal_cluster, [B], []}),
+        Id = expect_worker(A, partition, [B]),
+        expect_rpc(Id, B, 1, refused, busy),
+        expect_finish(autoheal_worker, [{run_id, Id}, {result, no_targets}]),
+        ?assertEqual(1, rpc:call(B, meck, num_calls, [ekka_cluster, heal, 1]))
+    end).
+
+t_heal_worker_crash_log(_Config) ->
+    Node = start_slave_node(heal_crash_log),
+    try
+        ok = watch_recovery_logs(Node),
+        Monitor = rpc:call(Node, erlang, whereis, [ekka_node_monitor]),
+        ok = ekka_node_monitor:cast(Node, {heal_partition, [invalid_view]}),
+        Id = expect_worker(Node, legacy, unknown),
+        expect_finish(autoheal_worker, [{run_id, Id}, {result, crashed}, {reason, function_clause}]),
+        ?assertEqual(Monitor, rpc:call(Node, erlang, whereis, [ekka_node_monitor]))
+    after
+        ekka_ct:stop_slave(Node),
+        snabbkaffe:stop()
+    end.
+
+expect_worker(Node, Kind, Targets) ->
+    Line = expect_event(autoheal_worker, [{phase, start}, {node, Node}, {kind, Kind}, {targets, Targets}]),
+    {match, [Id]} = re:run(Line, "run_id=([0-9]+) ", [{capture, all_but_first, list}]),
+    list_to_integer(Id).
+
+expect_rpc(Id, Node, Attempt, Result, Reason) ->
+    Fields = [{run_id, Id}, {target, Node}, {attempt, Attempt}],
+    expect_event(autoheal_rpc, [{phase, start} | Fields]),
+    Line = expect_finish(autoheal_rpc, [{result, Result}, {reason, Reason} | Fields]),
+    case {Result, Reason} of
+        {membership_confirmed, none} ->
+            ?assert(lists:suffix("Membership recovery completed on " ++ atom_to_list(Node), Line));
+        _ -> ok
+    end.
+
+expect_finish(Event, Fields) ->
+    Line = expect_event(Event, [{phase, finish} | Fields]),
+    ?assertMatch({match, _}, re:run(Line, "elapsed_ms=[0-9]+( |$)")),
+    Line.
+
+expect_event(Event, Fields) ->
+    receive
+        {autoheal_log, "event=" ++ _ = Format, Args} ->
+            Line = lists:flatten(io_lib:format(Format, Args)),
+            Words = string:tokens(Line, " "),
+            lists:foreach(fun({Key, Value}) ->
+                Field = lists:flatten(io_lib:format("~s=~0p", [Key, Value])),
+                ?assert(lists:member(Field, Words), {Field, Line})
+            end, [{event, Event} | Fields]),
+            Line
+    after 5000 -> ct:fail({missing_event, Event, Fields})
+    end.
+
 watch_recovery_logs(Node) ->
     watch_recovery_logs(Node, warning).
 
@@ -630,7 +722,8 @@ check_handoff_timeout(Names, ReportCount) ->
 
 t_unconfirmed_peer_heal_blocks_last_step(_Config) ->
     Test = self(),
-    Setup = fun([_Leader, N2, N3]) ->
+    Setup = fun([Leader, N2, N3]) ->
+        ok = watch_recovery_logs(Leader),
         install_handoff_mock(N3),
         ok = rpc:call(N2, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
             Test ! {heal_called, node()},
@@ -641,6 +734,12 @@ t_unconfirmed_peer_heal_blocks_last_step(_Config) ->
                        fun([Leader, N2, N3]) ->
                            expect_heal_calls([N3, N2]),
                            assert_no_heal_work(2500),
+                           expect_finish(autoheal_rpc, [{target, N3}, {result, membership_confirmed}]),
+                           expect_finish(autoheal_worker, [{kind, partition}, {result, done}]),
+                           Id = expect_worker(Leader, handoff, [N2, N3]),
+                           expect_rpc(Id, N2, 1, unconfirmed, unknown_heal_outcome),
+                           expect_finish(autoheal_worker, [{run_id, Id}, {result, failed},
+                                                          {reason, unknown_heal_outcome}]),
                            ?assert(ekka:is_running(N2, ekka)),
                            ?assert(ekka:is_running(Leader, ekka))
                        end).
@@ -939,13 +1038,19 @@ t_new_partition_event_for_same_peer(_Config) ->
         ok = wait_until(fun() -> leader_agrees(Nodes, Leader) end, 100),
         Test = self(),
         ok = watch_reports(Leader, Test),
+        ok = watch_recovery_logs(Reporter),
         %% Keep the peer in the reporter's partition list across both events.
         ok = mock_heal(Reporter, Test, fun(_) -> ok end),
         ok = inject_partition(Reporter, Peer),
         receive {cluster_view, Leader} -> ok after 10000 -> ct:fail(no_first_plan) end,
+        Fields = [{node, Reporter}, {leader, Leader}, {partitions, [Peer]}, {result, accepted}],
+        expect_event(autoheal_report, Fields),
         expect_heals([Reporter]),
+        receive {autoheal_log, "event=autoheal_report " ++ _, _} -> ct:fail(repeated_confirmation)
+        after 0 -> ok end,
         ok = inject_partition(Reporter, Peer),
         receive {cluster_view, Leader} -> ok after 10000 -> ct:fail(no_second_plan) end,
+        expect_event(autoheal_report, Fields),
         expect_heals([Reporter])
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
@@ -964,10 +1069,12 @@ t_report_falls_back_to_legacy_protocol(_Config) ->
         ok = watch_reports(L, Test),
         ok = mock_heal(R, Test, fun(_) -> ok end),
         ok = install_legacy_report_fallback(L),
+        ok = watch_recovery_logs(R),
         ok = inject_partition(R, P),
         receive {autoheal_msg, L, {report_partition, R}} -> ok
         after 10000 -> ct:fail(no_legacy_report)
         end,
+        expect_event(autoheal_report, [{node, R}, {leader, L}, {partitions, [P]}, {result, sent}]),
         receive {cluster_view, L} -> ok after 15000 -> ct:fail(no_plan) end,
         receive {autoheal_msg, L, {report_partition, R}} -> ct:fail(repeated_legacy_cast)
         after 6500 -> ok end,
@@ -1037,7 +1144,8 @@ check_concurrent_report(Names, Outcome) ->
                 expect_view_reads(Nodes);
             unknown ->
                 Worker ! unknown,
-                expect_log_prefix("Unconfirmed heal", 5000),
+                Line = expect_event(autoheal_dispatch, [{node, A}, {to, B}, {result, unconfirmed}]),
+                ?assertNotEqual(nomatch, string:find(Line, "Unconfirmed heal")),
                 {ok, _} = rpc:call(A, ekka_node_monitor, report_partition, [A, Other]),
                 {ok, _} = rpc:call(A, ekka_node_monitor, report_partition, [C, Event])
         end,
@@ -1090,12 +1198,16 @@ t_forward_failure_keeps_retained_reports(_Config) ->
         ok = mock_heal(C, Test, fun(_) -> ok end),
         ok = disable_autoheal(C),
         ok = inject_partition(C, B),
+        ok = watch_recovery_logs(B),
         ok = install_forward_failure_once(L),
         %% A peer delivered the report to B, which is not the leader.
         ok = rpc:call(B, ekka_autoheal, accept_retained_reports, [[C]]),
         receive {autoheal_msg, L, {retained_reports, [C], _}} -> ok
         after 15000 -> ct:fail(forward_not_retried)
         end,
+        Fields = [{node, B}, {leader, L}, {reporters, [C]}],
+        expect_event(autoheal_report, [{result, waiting}, {reason, unavailable} | Fields]),
+        expect_event(autoheal_report, [{result, accepted} | Fields]),
         expect_heal_called(C, 15000),
         expect_heals([])
     after
@@ -1339,9 +1451,8 @@ expect_log_args(Prefix, Pred, Timeout) ->
     end.
 
 expect_report_retry_log(Leader, Timeout) ->
-    expect_log_args("Cannot report the partitions",
-                    fun([_Partitions, {report_failed, Target, _}]) ->
-                        Target =:= Leader;
+    expect_log_args("event=autoheal_report ",
+                    fun([_, Target, _, report_failed | _]) -> Target =:= Leader;
                        (_) -> false
                     end, Timeout).
 
@@ -1735,21 +1846,31 @@ t_autoheal_does_not_retry_permanent_refusal(_Config) ->
     end.
 
 t_autoheal_excludes_successful_target_on_retry(_Config) ->
-    check_retry_excludes_target([ah_success1, ah_success2, ah_success3], fun() -> ok end).
+    check_retry_excludes_target([ah_success1, ah_success2, ah_success3], fun() -> ok end, done).
 
 t_autoheal_excludes_unknown_target_on_retry(_Config) ->
     check_retry_excludes_target([ah_unknown1, ah_unknown2, ah_unknown3],
-                                fun() -> exit(unknown_heal_outcome) end).
+                                fun() -> exit(unknown_heal_outcome) end, partial).
 
-check_retry_excludes_target(Names, Result) ->
+check_retry_excludes_target(Names, Result, Outcome) ->
     with_retry_split(Names, fun([Coordinator, Finished, Refused]) ->
+        ok = watch_recovery_logs(Coordinator),
         mock_heal(Finished, self(), fun(_) -> Result() end),
         mock_heal(Refused, self(), fun
             (1) -> {error, {guard_refused, busy}};
             (2) -> ok
         end),
         ok = ekka_node_monitor:cast(Coordinator, {heal_cluster, [Finished, Refused], []}),
-        expect_heals([Finished, Refused, Refused])
+        expect_heals([Finished, Refused, Refused]),
+        Id = expect_worker(Coordinator, partition, [Finished, Refused]),
+        case Outcome of
+            done -> expect_rpc(Id, Finished, 1, membership_confirmed, none);
+            partial -> expect_rpc(Id, Finished, 1, unconfirmed, unknown_heal_outcome)
+        end,
+        expect_rpc(Id, Refused, 1, refused, busy),
+        expect_rpc(Id, Refused, 2, membership_confirmed, none),
+        Fields = case Outcome of done -> []; partial -> [{unresolved, [Finished]}] end,
+        expect_finish(autoheal_worker, [{run_id, Id}, {result, Outcome} | Fields])
     end).
 
 t_autoheal_retry_handoff_keeps_exclusions_and_budget(_Config) ->
