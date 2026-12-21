@@ -32,6 +32,8 @@
         , join_cluster/2
         , join_admission/1
         , join_and_reboot/3
+        , join_and_reboot/4
+        , copy_complete/3
         , joining_cluster/1
         , ensure_started/0
         , ensure_stopped/0
@@ -78,12 +80,25 @@
 %% application start can be retried.
 -spec(start() -> ok | {error, term()}).
 start() ->
-    guarded_refusal(node(), [], fun start_mnesia/0).
+    guarded_start(fun guarded_refusal/3, fun start_mnesia/0).
+
+guarded_start(Guard, Action) ->
+    guarded_start(normal, Guard, Action).
+
+guarded_start(Mode, Guard, Action) ->
+    case ekka_member_admission:precheck(Mode) of
+        ok ->
+            case Guard(node(), [], Action) of
+                ok -> ekka_member_admission:postcheck();
+                Error -> Error
+            end;
+        Error -> Error
+    end.
 
 -spec(start_for_application() -> ok | {error, term()}).
 start_for_application() ->
     case joined_mnesia_is_running(reboot) of
-        true -> ok;
+        true -> ekka_member_admission:postcheck();
         false -> start()
     end.
 
@@ -122,23 +137,25 @@ data_dir() -> mnesia:system_info(directory).
 %% @doc Ensure mnesia started
 -spec(ensure_started() -> ok | {error, any()}).
 ensure_started() ->
-    guarded(node(), [], fun start_and_wait/0).
+    guarded_start(fun guarded/3, fun start_and_wait/0).
 
 restart(Prepare) ->
-    guarded(node(), [], fun() ->
-        ensure_ok(Prepare()),
-        ensure_ok(ensure_stopped()),
-        start_and_wait()
-    end).
+    restart(fun guarded/3, Prepare).
 
 %% Restart mnesia for a membership change. A guard refusal happened before the local
 %% application was stopped, so it is reported as {error, {guard_refused, Reason}} and can
 %% be retried; an error after the stop/start started keeps its own shape.
 restart_membership(Prepare) ->
-    guarded_refusal(node(), [], fun() ->
+    restart(fun guarded_refusal/3, Prepare).
+
+restart(Guard, Prepare) ->
+    guarded_start(restart, Guard, fun() ->
         ensure_ok(Prepare()),
         ensure_ok(ensure_stopped()),
-        start_and_wait()
+        case ekka_member_admission:status() of
+            ok -> start_and_wait();
+            Error -> Error
+        end
     end).
 
 start_and_wait() ->
@@ -216,7 +233,10 @@ delete_locked_schema() ->
     receive
         {locked, Holder} ->
             try
-                mnesia_schema:delete_schema2()
+                case mnesia_schema:delete_schema2() of
+                    ok -> ekka_member_snapshot:after_delete();
+                    Error -> Error
+                end
             after
                 Holder ! release,
                 receive
@@ -259,9 +279,12 @@ join_cluster(Node) when Node =/= node() ->
     join_cluster(Node, fun() -> ok end).
 
 join_cluster(Node, Prepare) when Node =/= node() ->
-    guarded_join(Node, Prepare, fun(_) -> ok end).
+    guarded_join(Node, manual, Prepare, fun(_) -> ok end).
 
 join_and_reboot(Node, Prepare, Reboot) when Node =/= node() ->
+    join_and_reboot(Node, manual, Prepare, Reboot).
+
+join_and_reboot(Node, Mode, Prepare, Reboot) when Node =/= node() ->
     Joiner = self(),
     Joined = fun(Monitor) ->
         %% Observers can confirm the join while the guard releases its locks.
@@ -269,7 +292,7 @@ join_and_reboot(Node, Prepare, Reboot) when Node =/= node() ->
         ok = application:set_env(ekka, joined_mnesia, {pending, Joiner, Monitor}),
         {joined, Monitor}
     end,
-    try guarded_join(Node, Prepare, Joined) of
+    try guarded_join(Node, Mode, Prepare, Joined) of
         {joined, Monitor} ->
             ok = application:set_env(ekka, joined_mnesia, {Joiner, Monitor}),
             Reboot();
@@ -289,10 +312,14 @@ join_admission(Node) ->
         Reply -> Reply
     end.
 
-guarded_join(Node, Prepare, Joined) ->
+guarded_join(Node, Mode, Prepare, Joined) ->
     guarded(node(), [Node], fun() ->
         with_join_lock(node(), {outgoing, self()}, fun() ->
-            with_join_lock(Node, incoming, fun() -> admit_join(Node, Prepare, Joined) end)
+            with_join_lock(Node, incoming, fun() ->
+                ekka_member_state:legacy_operation([node(), Node], fun() ->
+                    admit_join(Node, Mode, Prepare, Joined)
+                end)
+            end)
         end)
     end).
 
@@ -320,18 +347,49 @@ with_join_lock(Node, Role, Action) ->
 lock_server(Node) when Node =:= node() -> whereis(global_name_server);
 lock_server(Node) -> rpc:call(Node, erlang, whereis, [global_name_server], 5000).
 
-admit_join(Node, Prepare, Joined) ->
-    case join_admission(Node) of
-        ok -> prepare_and_join(Node, Prepare, Joined);
-        {badrpc, nodedown} -> {error, {node_down, Node}};
-        {badrpc, Reason} -> {error, Reason};
+admit_join(Node, Mode, Prepare, Joined) ->
+    case join_target(Node, Mode) of
+        {ok, Id, Previous} ->
+            case ekka_member_state:join_source(Id) of
+                {ok, Source} ->
+                    case Prepare() of
+                        ok ->
+                            try do_join(Node, Source, Id, Previous, Joined)
+                            catch throw:{error, _} = Error -> Error
+                            end;
+                        Error -> Error
+                    end;
+                {error, unclean_join_source} when Mode =:= auto -> ignore;
+                Error -> Error
+            end;
+        {error, {existing_member, _}} = Error ->
+            case is_node_in_cluster(Node) of
+                true when Mode =:= auto -> ignore;
+                true -> {error, {already_in_cluster, Node}};
+                false -> Error
+            end;
         Error -> Error
     end.
 
-prepare_and_join(Node, Prepare, Joined) ->
-    case Prepare() of
-        ok -> do_join(Node, Joined);
-        Error -> Error
+join_target(Node, Mode) ->
+    try erpc:call(Node, ekka_member_state, join_target, [node(), Mode], 5000)
+    catch
+        error:{exception, undef, [{ekka_member_state, join_target, [Self, Mode], _} | _]}
+            when Self =:= node() -> legacy_target(Node);
+        error:{erpc, noconnection} -> {error, {node_down, Node}};
+        Class:Reason -> {error, {join_target_unavailable, Node, Class, Reason}}
+    end.
+
+legacy_target(Node) ->
+    try
+        {{_, _, _}, _} = Id = erpc:call(Node, mnesia, table_info, [schema, cookie], 5000),
+        Members = erpc:call(Node, mnesia, system_info, [db_nodes], 5000),
+        case lists:member(node(), Members) of
+            true -> {error, {existing_member, node()}};
+            false -> {ok, Id, legacy}
+        end
+    catch
+        _:_ -> {error, cluster_view_unavailable}
     end.
 
 %% The guard either runs the action and returns its result, or refuses it with
@@ -407,11 +465,13 @@ lock_holders(Node) ->
     catch _:_ -> []
     end.
 
-do_join(Node, Joined) ->
-    %% Stop mnesia and delete schema first
+do_join(Node, Source, Id, Previous, Joined) ->
     ensure_ok(ensure_stopped()),
+    ensure_ok(filelib:ensure_dir(filename:join(data_dir(), "schema.DAT"))),
+    ensure_ok(ekka_member_snapshot:begin_join(Source, Id)),
+    ?LOG(notice, "Joining cluster ~p via ~p from ~p; previous decision: ~p, directory: ~ts",
+         [Id, Node, node(), Previous, data_dir()]),
     ensure_ok(delete_schema()),
-    %% Start mnesia and cluster to node
     ensure_ok(start_and_wait()),
     %% The owner and its marker disappear together even if the join is killed.
     Tab = ets:new(ekka_join_copy, [named_table, protected]),
@@ -425,9 +485,48 @@ do_join(Node, Joined) ->
         ensure_ok(copy_schema(node())),
         copy_tables(),
         ensure_ok(wait_for(tables)),
-        Joined(Monitor)
+        case finish_join(Node, Id, Previous, Monitor) of
+            ok -> Joined(Monitor);
+            Error ->
+                ?LOG(error, "Joining cluster ~p via ~p failed: target=~p directory=~ts "
+                     "local_identity=incomplete result=~p. Preserve this directory and verify "
+                     "the admission decision before taking further action.",
+                     [Id, Node, node(), data_dir(), Error]),
+                Error
+        end
     after
         ets:delete(Tab)
+    end.
+
+copy_complete(Joiner, Monitor, Id) ->
+    ets:info(ekka_join_copy, owner) =:= Joiner andalso
+        whereis(mnesia_monitor) =:= Monitor andalso
+        mnesia:table_info(schema, cookie) =:= Id andalso
+        lists:member(node(), mnesia:table_info(schema, disc_copies)) andalso
+        ekka_member_state:local_ready().
+
+finish_join(Node, Id, legacy, Monitor) ->
+    case {whereis(mnesia_monitor), mnesia:table_info(schema, cookie), ekka_member_state:protocol(),
+          lists:member(Node, running_nodes())} of
+        {Monitor, Id, legacy, true} -> ekka_member_snapshot:complete_join(Id, legacy);
+        _ -> {error, cluster_view_changed}
+    end;
+finish_join(Node, Id, Previous, Monitor) ->
+    try erpc:call(Node, ekka_member_state, commit_join, [self(), Monitor, Id, Previous]) of
+        {ok, G} ->
+            case copy_complete(self(), Monitor, Id) andalso
+                 ekka_member_snapshot:complete_join(Id, G) of
+                ok ->
+                    ?LOG(notice, "Member admission committed: cluster=~p coordinator=~p target=~p "
+                         "generation=~p coordinator_snapshot=ok joining_identity=saved "
+                         "service=pending directory=~ts", [Id, Node, node(), G, data_dir()]),
+                    ok;
+                false -> {error, {join_committed_identity_failed, G, join_copy_changed}};
+                {error, Reason} -> {error, {join_committed_identity_failed, G, Reason}}
+            end;
+        Error -> Error
+    catch
+        Class:Reason -> {error, {join_result_unknown, Node, {Class, Reason}}}
     end.
 
 %% The observer must belong to this incarnation of the joining schema.

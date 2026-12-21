@@ -69,6 +69,12 @@ force_leave(Member = #member{node = Node}, Expiry) ->
         ignore ->
             ?LOG(info, "Membership record of node ~s changed before its removal; keeping it.",
                  [Node]);
+        {error, {removal_committed_snapshot_failed, Details}} ->
+            ?LOG(error, "Removal committed for node ~s but the coordinator snapshot failed. "
+                        "Check storage and verify the saved decision: ~p", [Node, Details]);
+        {error, {removal_committed_decision_pending, Reason}} ->
+            ?LOG(error, "Schema copy removed for node ~s but the removal decision is unconfirmed. "
+                        "Verify the outcome before taking further action: ~p", [Node, Reason]);
         {error, {previous_removal_unconfirmed, _}} -> ok;
         {error, Reason} ->
             ?LOG(warning, "Could not remove node ~s from the cluster: ~p. The member is "

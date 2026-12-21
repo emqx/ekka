@@ -9,7 +9,7 @@
 -define(BASE, "0.8.1.18").
 
 all() ->
-    [t_join_old_target, t_heal_with_old_coordinator,
+    [t_legacy_seed, t_single_seed, t_join_old_target, t_heal_with_old_coordinator,
      t_forward_after_last_upgrade, t_handoff_after_last_upgrade].
 
 init_per_suite(Config) ->
@@ -59,15 +59,16 @@ prepare_upgrade(Dir) ->
 write_term(Path, Term) ->
     file:write_file(Path, io_lib:format("~p.~n", [Term])).
 
+init_per_testcase(Case, Config) when Case =:= t_legacy_seed; Case =:= t_single_seed ->
+    Names = case Case of t_legacy_seed -> [legacy_seed, old_peer]; t_single_seed -> [only_seed] end,
+    [A | Peers] = Nodes = [ekka_ct:start_slave(node, Name) || Name <- Names],
+    [start_released(N, Config) || N <- Nodes],
+    [ok = erpc:call(N, ekka, join, [A]) || N <- Peers],
+    [{nodes, Nodes} | Config];
 init_per_testcase(_, Config) ->
     Nodes = [C, A, B] = [ekka_ct:start_slave(node, N) || N <- [ru38c, ru38a, ru38b]],
     try
-        [begin
-            true = rpc:call(N, code, replace_path, [ekka, filename:join(proplists:get_value(old, Config), "ebin")]),
-            ok = ekka_autoheal_SUITE:init_app_envs(N),
-            ok = rpc:call(N, ekka, start, []),
-            {ok, ?BASE} = rpc:call(N, application, get_key, [ekka, vsn])
-        end || N <- Nodes],
+        [start_released(N, Config) || N <- Nodes],
         [ok = rpc:call(N, ekka, join, [C]) || N <- [A, B]],
         [upgrade(N, Config) || N <- [A, B]],
         false = rpc:call(C, erlang, function_exported, [ekka_autoheal, accept_retained_reports, 1]),
@@ -76,6 +77,13 @@ init_per_testcase(_, Config) ->
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         erlang:raise(Class, Reason, Stack)
     end.
+
+start_released(N, Config) ->
+    true = erpc:call(N, code, replace_path, [ekka, filename:join(proplists:get_value(old, Config), "ebin")]),
+    ok = ekka_autoheal_SUITE:init_app_envs(N),
+    ok = erpc:call(N, ekka, start, []),
+    {ok, ?BASE} = erpc:call(N, application, get_key, [ekka, vsn]),
+    ?assertNot(lists:member(ekka_member_state, erpc:call(N, mnesia, system_info, [tables]))).
 
 upgrade(N, Config) ->
     {ok, OldVsn} = rpc:call(N, application, get_key, [ekka, vsn]),
@@ -89,6 +97,53 @@ upgrade(N, Config) ->
 
 end_per_testcase(_, Config) ->
     lists:foreach(fun ekka_ct:stop_slave/1, proplists:get_value(nodes, Config)).
+
+t_legacy_seed(Config) ->
+    [A, B] = proplists:get_value(nodes, Config),
+    Id = copy_stopped_seed(A, [B]),
+    ?assertEqual(legacy, erpc:call(A, ekka_member_state, protocol, [])),
+    ?assertMatch(#{activation_blockers := [B]}, erpc:call(A, ekka_member_state, diagnostics, [B])),
+    C = ekka_member_admission_SUITE:start(new_peer),
+    try
+        ok = erpc:call(C, ekka, join, [A]),
+        ?assertEqual(legacy, erpc:call(A, ekka_member_state, protocol, [])),
+        ?assertEqual(legacy, erpc:call(C, ekka_member_state, protocol, [])),
+        ok = erpc:call(A, ekka, force_leave, [B]),
+        [ekka_member_state_SUITE:maintain(N) || N <- [A, C]],
+        ekka_member_state_SUITE:await_enabled(A),
+        ekka_member_state_SUITE:assert_initial([A,C]),
+        assert_seed(A, Id)
+    after ekka_ct:stop_slave(C)
+    end.
+
+t_single_seed(Config) ->
+    [A] = proplists:get_value(nodes, Config),
+    Id = copy_stopped_seed(A, []),
+    ekka_member_state_SUITE:await_enabled(A),
+    ekka_member_state_SUITE:assert_initial([A]),
+    assert_seed(A, Id).
+
+copy_stopped_seed(A, Peers) ->
+    Id = ekka_member_state_SUITE:cookie(A),
+    {atomic, ok} = erpc:call(A, mnesia, create_table, [seed_data, [{disc_copies, [A]}]]),
+    ok = erpc:call(A, mnesia, dirty_write, [{seed_data, key, original}]),
+    Source = ekka_member_admission_SUITE:dir(A),
+    Dest = Source ++ ".copy",
+    [ok = ekka_member_state_SUITE:stop_clean(N) || N <- Peers ++ [A]],
+    ok = file:make_dir(Dest),
+    {ok, Files} = file:list_dir(Source),
+    [{ok, _} = file:copy(filename:join(Source, F), filename:join(Dest, F)) || F <- Files],
+    A = ekka_member_state_SUITE:restart_vm(A),
+    ok = erpc:call(A, application, set_env, [mnesia, dir, Dest, [{persistent, true}]]),
+    ok = erpc:call(A, ekka, start, []),
+    ?assertEqual(Dest, ekka_member_admission_SUITE:dir(A)),
+    assert_seed(A, Id),
+    Id.
+
+assert_seed(A, Id) ->
+    ?assertEqual(Id, ekka_member_state_SUITE:cookie(A)),
+    ok = erpc:call(A, mnesia, wait_for_tables, [[seed_data], 5000]),
+    ?assertEqual([{seed_data, key, original}], erpc:call(A, mnesia, dirty_read, [seed_data, key])).
 
 t_join_old_target(Config) ->
     [C | _] = Nodes = proplists:get_value(nodes, Config),
@@ -159,6 +214,9 @@ t_handoff_after_last_upgrade(Config) ->
     upgrade(C, Config),
     ok = rpc:call(B, ekka, leave, []),
     ?assertEqual(lists:sort([A, C]), lists:sort(rpc:call(C, ekka_mnesia, running_nodes, []))),
+    %% Complete the broker's post-upgrade setup before the coordinated restarts.
+    [ekka_member_state_SUITE:enable_callbacks(N) || N <- [A, C]],
+    ekka_member_state_SUITE:assert_initial([A, C]),
     Test = self(),
     ok = rpc:call(A, ekka, callback, [reboot, fun() -> Test ! peer_healed, ok end]),
     ok = rpc:call(C, ekka, callback, [reboot, fun() -> Test ! {coordinator_healed, ekka:start()}, ok end]),

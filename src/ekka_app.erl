@@ -18,10 +18,17 @@
 
 -behaviour(application).
 
--export([start/2, stop/1]).
+-export([start/2, prep_stop/1, stop/1]).
 
 start(_Type, _Args) ->
-    ekka_sup:start_link().
+    case ekka_member_admission:postcheck() of
+        ok -> ekka_sup:start_link();
+        Error -> Error
+    end.
+
+prep_stop(State) ->
+    ok = ekka_member_admission:await_evidence(),
+    State.
 
 stop(_State) ->
 	ok.

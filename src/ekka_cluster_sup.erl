@@ -39,7 +39,7 @@ start_child(M, Args) ->
 
 child_spec(M, Args) ->
     Shutdown = case M of
-        ekka_member_removal -> infinity;
+        ekka_member_state -> infinity;
         _ -> 5000
     end,
     {M, {M, start_link, Args}, permanent, Shutdown, worker, [M]}.
@@ -86,5 +86,5 @@ init([]) ->
                      [Mcast];
                  _Other -> []
              end,
-    {ok, {{one_for_one, 10, 100}, [removal_workers(), child_spec(ekka_member_removal, []) | Childs]}}.
+    {ok, {{one_for_one, 10, 100}, [removal_workers(), child_spec(ekka_member_state, []) | Childs]}}.
 
