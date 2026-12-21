@@ -45,6 +45,8 @@
 -define(UNRESOLVED, {?MODULE, unresolved}).
 -define(ACCEPTED_REPORTS_KEY, {?MODULE, accepted_reports}).
 -define(PLANNER_LOG_KEY, {?MODULE, planner_log}).
+-define(DISPATCH_RETRY_LOG, {?MODULE, dispatch_retry_log}).
+-define(MAX_DISPATCH_RETRIES_LOGGED, 32).
 -define(WAIT_LOG_INTERVAL, 60000).
 %% Older workers only subtract exclusions from node lists, so the marker is safe to forward.
 -define(REPORTED_HEAL, {?MODULE, reported_heal}).
@@ -191,9 +193,9 @@ handle_msg({worker_failed, _Pid, _Reason}, Autoheal) ->
 handle_msg({'EXIT', Pid, {dispatch_result, Result}}, Autoheal = #autoheal{proc = Pid}) ->
     _ = take_worker(),
     after_dispatch(Result, Autoheal#autoheal{proc = undefined});
-handle_msg({handoff_wait, To, Targets, Time, Elapsed}, Autoheal) ->
-    case log_wait({?MODULE, handoff_wait}, {To, Targets}) of
-        true -> emit_dispatch(handoff, To, Targets, Time, Elapsed, waiting, monitor_not_ready);
+handle_msg({dispatch_retry_log, Kind, To, Targets, Time, Elapsed, Result, Reason}, Autoheal) ->
+    case log_dispatch_retry(Kind, Targets, {To, Reason}) of
+        true -> emit_dispatch(Kind, To, Targets, Time, Elapsed, Result, Reason);
         false -> ok
     end,
     Autoheal;
@@ -208,9 +210,14 @@ handle_msg({retry_forward, Leader, Reports, Reason}, Autoheal) ->
 handle_msg({retry_forward, Reports}, Autoheal = #autoheal{delay = Delay}) ->
     retain_reports(Reports),
     ensure_planner(Delay, Autoheal);
-handle_msg({'EXIT', Pid, normal}, Autoheal = #autoheal{proc = Pid}) ->
-    finish_worker(normal, Autoheal);
+handle_msg({forward_done, Wait}, Autoheal) ->
+    case get({?MODULE, dispatch_wait}) of
+        Wait -> erase({?MODULE, dispatch_wait});
+        _ -> ok
+    end,
+    Autoheal;
 handle_msg({'EXIT', Pid, Reason}, Autoheal = #autoheal{proc = Pid}) ->
+    clear_dispatch_wait(),
     finish_worker(Reason, Autoheal);
 
 handle_msg(Msg, Autoheal) ->
@@ -336,7 +343,6 @@ plan_split_view(Autoheal = #autoheal{delay = Delay}) ->
         true ->
             case read_split_view() of
                 {ok, SplitView} ->
-                    clear_planner_log(),
                     Recheck = erlang:erase(?RECHECK_REPORTS_KEY),
                     plan_after_recheck(SplitView, take_pending(), Delay,
                                        cancel_planner(Autoheal), Recheck);
@@ -490,17 +496,21 @@ plan_after_recheck([], Pending, Delay, Autoheal, {Reports, _}) ->
     ?LOG(warning, "Membership view is complete after peer recovery; partition reports from ~p "
          "only triggered a recheck. Verify cross-node MQTT delivery in both directions.", [Reports]),
     plan_after_view([], Pending, Delay, Autoheal);
-plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _}) ->
+plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _} = Recheck) ->
     case planner_leader() of
         Leader when Leader =:= node() ->
             ?LOG(warning, "Autoheal on ~p is planning a heal after peer recovery. "
                  "Partition reports from ~0p, split view: ~0p", [Leader, Reports, SplitView]),
             plan_heal(SplitView, Pending, Delay, Autoheal);
         undefined ->
-            ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because the "
-                 "leader is not known yet. Partition reports from ~0p, split view: ~0p",
-                 [node(), Reports, SplitView]),
-            erlang:put(?RECHECK_REPORTS_KEY, {Reports, undefined}),
+            put(?RECHECK_REPORTS_KEY, Recheck),
+            case log_wait(?RECHECK_REPORTS_KEY, Reports) of
+                true ->
+                    ?LOG(warning, "Autoheal on ~p stopped planning after peer recovery because the "
+                         "leader is not known yet. Partition reports from ~0p, split view: ~0p",
+                         [node(), Reports, SplitView]);
+                false -> ok
+            end,
             retain_reports(Pending),
             schedule_planner(Delay, Autoheal);
         Leader ->
@@ -526,34 +536,41 @@ log_planner_wait(Reason) ->
 log_wait(Key, Reason) ->
     Now = now_ms(),
     case get(Key) of
-        {Reason, Last} when Now - Last < ?WAIT_LOG_INTERVAL -> false;
+        {Reason, Last} when is_integer(Last), Now - Last < ?WAIT_LOG_INTERVAL -> false;
         _ -> put(Key, {Reason, Now}), true
     end.
 
-clear_planner_log() ->
-    _ = erlang:erase(?PLANNER_LOG_KEY),
-    ok.
-
 forward_reports(Leader, Reports, Autoheal) ->
+    erase(?DISPATCH_RETRY_LOG),
+    Retry = case get({?MODULE, dispatch_wait}) of
+        {{Leader, Reports, _}, _} = Wait -> Wait;
+        _ -> erase({?MODULE, dispatch_wait}), undefined
+    end,
     Monitor = self(),
-    spawn(fun() -> deliver_reports(Monitor, Leader, Reports) end),
+    spawn(fun() ->
+        case deliver_reports(Leader, Reports) of
+            {retry, Reason} -> Monitor ! {autoheal, {retry_forward, Leader, Reports, Reason}};
+            ok when Retry =/= undefined -> Monitor ! {autoheal, {forward_done, Retry}};
+            ok -> ok
+        end
+    end),
     Autoheal.
 
-deliver_reports(Monitor, Leader, Reports) ->
+deliver_reports(Leader, Reports) ->
     case rpc:call(Leader, ?MODULE, accept_retained_reports, [Reports, undefined], 10000) of
         {ok, Receiver} when is_pid(Receiver) ->
             ?LOG(warning, "event=autoheal_report node=~p leader=~p reporters=~0p result=accepted",
                  [node(), Leader, Reports]);
         {error, Reason} when Reason =:= not_leader orelse Reason =:= disabled orelse
                              Reason =:= unavailable orelse Reason =:= monitor_not_ready ->
-            Monitor ! {autoheal, {retry_forward, Leader, Reports, Reason}};
+            {retry, Reason};
         {badrpc, {'EXIT', {undef, [{?MODULE, accept_retained_reports, _, _} | _]}}} ->
             case legacy_forward(Leader, Reports) of
                 ok ->
                     ?LOG(warning, "event=autoheal_report node=~p leader=~p reporters=~0p "
                          "result=sent reason=legacy", [node(), Leader, Reports]);
                 {error, monitor_not_ready} ->
-                    Monitor ! {autoheal, {retry_forward, Leader, Reports, monitor_not_ready}};
+                    {retry, monitor_not_ready};
                 Error -> warn_forward(Leader, Reports, Error)
             end;
         Error ->
@@ -744,11 +761,24 @@ log_dispatch_wait(Reason, Targets) ->
 
 clear_dispatch_wait() ->
     erase({?MODULE, dispatch_wait}),
-    erase({?MODULE, handoff_wait}).
+    erase(?DISPATCH_RETRY_LOG).
 
-%% Each dispatch runs in a new process. Only the monitor can suppress repeated waits.
-log_dispatch(handoff, To, Targets, {Time, Start}, waiting, monitor_not_ready) ->
-    send_to_monitor({handoff_wait, To, Targets, Time, now_ms() - Start});
+%% Candidates can alternate across dispatch workers. Keep one bounded window per plan.
+log_dispatch_retry(Kind, Targets, Block) ->
+    Now = now_ms(),
+    Recent = case get(?DISPATCH_RETRY_LOG) of
+        {Kind, Targets, Seen} ->
+            maps:filter(fun(_, Last) -> Now - Last < ?WAIT_LOG_INTERVAL end, Seen);
+        _ -> #{}
+    end,
+    case is_map_key(Block, Recent) orelse map_size(Recent) >= ?MAX_DISPATCH_RETRIES_LOGGED of
+        true -> false;
+        false -> put(?DISPATCH_RETRY_LOG, {Kind, Targets, Recent#{Block => Now}}), true
+    end.
+
+log_dispatch(Kind, To, Targets, {Time, Start}, Result, Reason)
+  when Result =:= waiting; Result =:= busy; Result =:= refused ->
+    send_to_monitor({dispatch_retry_log, Kind, To, Targets, Time, now_ms() - Start, Result, Reason});
 log_dispatch(Kind, To, Targets, {Time, Start}, Result, Reason) ->
     emit_dispatch(Kind, To, Targets, Time, now_ms() - Start, Result, Reason).
 
@@ -1130,6 +1160,7 @@ mark_event(Node, EventRef) ->
                lists:keystore(Node, 1, accepted_events(), {Node, EventRef})).
 
 cancel_planner(Autoheal) ->
+    erase(?PLANNER_LOG_KEY),
     _ = ensure_cancel_timer(Autoheal#autoheal.timer),
     case erlang:erase(?RECHECK_REPORTS_KEY) of
         undefined -> ok;

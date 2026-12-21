@@ -610,25 +610,36 @@ schedule_retry(Partitions, Reason) ->
 
 log_retry(LogKey, Reason, Partitions) ->
     Now = erlang:monotonic_time(millisecond),
-    Key = {Reason, Partitions},
-    case get(LogKey) of
-        {Key, Last} when Now - Last < ?RETRY_LOG_INTERVAL ->
+    {Cause, Leader, Detail} = case Reason of
+        {Tag, Target, Error} -> {Tag, Target, retry_error(Error)};
+        {Tag, Target} -> {Tag, Target, none};
+        Tag -> {Tag, undefined, none}
+    end,
+    Seen = case get(LogKey) of
+        {Leader, Partitions, Times} -> Times;
+        _ -> #{}
+    end,
+    Key = {Cause, Detail},
+    case maps:get(Key, Seen, undefined) of
+        Last when is_integer(Last), Now - Last < ?RETRY_LOG_INTERVAL ->
             ok;
         Previous ->
-            put(LogKey, {Key, Now}),
+            put(LogKey, {Leader, Partitions, Seen#{Key => Now}}),
             {Level, Text} = case Previous of
-                {Key, _} -> {warning, "Still cannot report the partitions"};
-                _ -> {critical, "Cannot report the partitions"}
-            end,
-            {Cause, Leader} = case Reason of
-                {Tag, Target, _} -> {Tag, Target};
-                {Tag, Target} -> {Tag, Target};
-                Tag -> {Tag, undefined}
+                undefined -> {critical, "Cannot report the partitions"};
+                _ -> {warning, "Still cannot report the partitions"}
             end,
             ?LOG(Level, "event=autoheal_report node=~p leader=~p partitions=~0p "
                  "result=waiting reason=~p retry_interval_ms=~p ~s ~0p (~0P); retrying",
                  [node(), Leader, Partitions, Cause, ?CONFIRM_DELAY, Text, Partitions, Reason, 7])
     end.
+
+%% Keep a finite set of retry keys without retaining RPC replies or stack arguments.
+retry_error({'EXIT', Error}) -> retry_error(Error);
+retry_error({error, Error}) -> retry_error(Error);
+retry_error({Tag, _}) -> retry_error(Tag);
+retry_error(Tag) when Tag =:= timeout; Tag =:= noproc; Tag =:= nodedown; Tag =:= undef -> Tag;
+retry_error(_) -> other.
 
 %% Retries are tracked in the process dictionary so that #state{} keeps its shape:
 %% Ekka is hot-upgraded by load_module only, without code_change.

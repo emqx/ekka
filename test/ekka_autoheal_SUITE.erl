@@ -174,8 +174,56 @@ t_handoff_retries_monitor_startup(_Config) ->
     with_reported_heal([ah_boot1, ah_boot2, ah_boot3], fun complete_view/2, 3, Setup,
         fun([A, B, C]) ->
             expect_heals([C, B, C, A]),
+            assert_dispatch_logs_cleared(A),
             ?assertEqual(2, rpc:call(C, meck, num_calls, [ekka_autoheal, continue_heal, '_']))
         end).
+
+t_dispatch_refusals_rotate_candidates(_Config) ->
+    Test = self(),
+    with_heal_cluster([rot_a, rot_b, rot_c], fun complete_view/2, fun([A, B, C] = Nodes) ->
+        ok = wait_until(fun() -> leader_agrees(Nodes, A) end, 100),
+        ok = watch_recovery_logs(A),
+        ok = mock_heal(A, Test, fun(_) -> ok end),
+        First = rpc:call(A, ekka_membership, coordinator, [[B, C]]),
+        [Last] = [B, C] -- [First],
+        [ok = rpc:call(N, meck, new, [ekka_autoheal, [passthrough, no_link]]) || N <- [B, C]],
+        ok = rpc:call(First, meck, expect, [ekka_autoheal, continue_heal, 4, {error, busy}]),
+        Replies = [{error, disabled}, {error, disabled}, meck:passthrough()],
+        ok = rpc:call(Last, meck, expect, [ekka_autoheal, continue_heal, 4, meck:seq(Replies)]),
+        ok = rpc:call(A, ekka_autoheal, accept_retained_reports, [[A]]),
+        expect_heals([A]),
+        [?assertEqual(3, rpc:call(N, meck, num_calls, [ekka_autoheal, continue_heal, '_'])) || N <- [B, C]],
+        expect_event(autoheal_dispatch, [{to, First}, {result, busy}]),
+        expect_event(autoheal_dispatch, [{to, Last}, {result, refused}, {reason, disabled}]),
+        expect_event(autoheal_dispatch, [{result, waiting}, {reason, no_coordinator}]),
+        expect_event(autoheal_dispatch, [{to, Last}, {result, accepted}]),
+        assert_dispatch_logs_cleared(A)
+    end).
+
+assert_dispatch_logs_cleared(Node) ->
+    Monitor = rpc:call(Node, erlang, whereis, [ekka_node_monitor]),
+    {dictionary, Dict} = rpc:call(Node, erlang, process_info, [Monitor, dictionary]),
+    ?assertNot(lists:keymember({ekka_autoheal, dispatch_wait}, 1, Dict)),
+    ?assertNot(lists:keymember({ekka_autoheal, dispatch_retry_log}, 1, Dict)).
+
+t_dispatch_retry_log_bound(_Config) ->
+    State = ekka_autoheal:init(),
+    Key = {ekka_autoheal, dispatch_retry_log},
+    Retry = fun(I) ->
+        Peer = list_to_atom("coord" ++ integer_to_list(I) ++ "@localhost"),
+        Msg = {dispatch_retry_log, partition, Peer, [node()], 0, 0, busy, busy},
+        State = ekka_autoheal:handle_msg(Msg, State)
+    end,
+    lists:foreach(Retry, lists:seq(1, 32)),
+    {partition, Targets, Seen} = Full = get(Key),
+    ?assertEqual(32, map_size(Seen)),
+    lists:foreach(Retry, lists:seq(33, 65)),
+    ?assertEqual(Full, get(Key)),
+    %% Expire the window without waiting a minute.
+    put(Key, {partition, Targets, maps:map(fun(_, Time) -> Time - 60000 end, Seen)}),
+    Retry(33),
+    {partition, Targets, Fresh} = erase(Key),
+    ?assertEqual([{'coord33@localhost', busy}], maps:keys(Fresh)).
 
 t_dispatch_wait_spans_planner_retries(_Config) ->
     Test = self(),
@@ -389,11 +437,20 @@ t_repeated_peer_reports_only_warn_after_complete_view(_Config) ->
 
 t_repeated_peer_reports_allow_heal_of_visible_split(_Config) ->
     with_repeated_peer_reports([ah_vdup1, ah_vdup2, ah_vdup3], fun([A, B, C]) ->
+        ok = rpc:call(A, meck, new, [ekka_membership, [passthrough, no_link]]),
+        ok = rpc:call(A, meck, expect, [ekka_membership, is_converged, 0,
+                                        meck:seq([false, false, meck:passthrough()])]),
         install_majority_view(A, B, C),
         Reporters = lists:sort([A, B]),
         receive
-            {autoheal_log, "Autoheal on " ++ _, [A, Reporters, [_ | _]]} -> ok
-        after 5000 -> ct:fail(no_visible_split_warning)
+            {autoheal_log, "Autoheal on ~p stopped planning" ++ _, [A, Reporters, [_ | _]]} -> ok
+        after 5000 -> ct:fail(no_leader_wait)
+        end,
+        receive
+            {autoheal_log, "Autoheal on ~p stopped planning" ++ _, [A, Reporters, _]} ->
+                ct:fail(repeated_leader_wait);
+            {autoheal_log, "Autoheal on ~p is planning" ++ _, [A, Reporters, [_ | _]]} -> ok
+        after 7000 -> ct:fail(no_visible_split_warning)
         end,
         expect_heal_calls([C]),
         receive
@@ -1249,7 +1306,8 @@ t_forward_failure_keeps_retained_reports(_Config) ->
         ok = disable_autoheal(C),
         ok = inject_partition(C, B),
         ok = watch_recovery_logs(B),
-        ok = install_forward_failure_once(L),
+        Replies = [{error, unavailable}, {error, unavailable}, meck:passthrough()],
+        ok = rpc:call(L, meck, expect, [ekka_autoheal, accept_retained_reports, 2, meck:seq(Replies)]),
         %% A peer delivered the report to B, which is not the leader.
         ok = rpc:call(B, ekka_autoheal, accept_retained_reports, [[C]]),
         receive {autoheal_msg, L, {retained_reports, [C], _}} -> ok
@@ -1259,11 +1317,20 @@ t_forward_failure_keeps_retained_reports(_Config) ->
         expect_event(autoheal_report, [{result, waiting}, {reason, unavailable} | Fields]),
         expect_event(autoheal_report, [{result, accepted} | Fields]),
         expect_heal_called(C, 15000),
-        expect_heals([])
+        expect_heals([]),
+        assert_dispatch_logs_cleared(B)
     after
         lists:foreach(fun ekka_ct:stop_slave/1, Nodes),
         snabbkaffe:stop()
     end.
+
+t_late_forward_completion_keeps_new_wait(_Config) ->
+    State = ekka_autoheal:init(),
+    Key = {ekka_autoheal, dispatch_wait},
+    Reason = {node(), [node()], unavailable},
+    put(Key, {Reason, 2}),
+    State = ekka_autoheal:handle_msg({forward_done, {Reason, 1}}, State),
+    ?assertEqual({Reason, 2}, erase(Key)).
 
 t_unconfirmed_forward_is_not_replayed(_Config) ->
     Test = self(),
@@ -1278,8 +1345,15 @@ t_unconfirmed_forward_is_not_replayed(_Config) ->
                     Test ! {accepted, Result},
                     Result
                 end]),
+            ok = watch_recovery_logs(Sender),
+            ok = rpc:call(Sender, meck, new, [ekka_membership, [passthrough, no_link]]),
+            ok = rpc:call(Sender, meck, expect, [ekka_membership, is_converged, 0, false]),
             ok = rpc:call(Sender, ekka_autoheal, accept_retained_reports, [[Reporter]]),
+            expect_event(autoheal_dispatch, [{result, waiting}, {reason, leader_unknown}]),
+            ok = rpc:call(Sender, meck, unload, [ekka_membership]),
             receive {accepted, {ok, _}} -> ok after 10000 -> ct:fail(no_acceptance) end,
+            expect_event(autoheal_report, [{leader, Leader}, {reporters, [Reporter]}, {result, accepted}]),
+            assert_dispatch_logs_cleared(Sender),
             ok = rpc:call(Leader, application, stop, [ekka]),
             ok = rpc:call(Leader, ekka, start, []),
             receive
@@ -1456,20 +1530,6 @@ install_partial_view(Nodes, PartialNode, Visible) ->
 
 disable_autoheal(Node) ->
     rpc:call(Node, application, set_env, [ekka, cluster_autoheal, false]).
-
-install_forward_failure_once(Node) ->
-    Key = {?MODULE, forward_failures},
-    ok = rpc:call(Node, application, set_env, [ekka, Key, 1]),
-    ok = rpc:call(Node, meck, expect, [ekka_autoheal, accept_retained_reports,
-        fun(Reports, Ref) ->
-            case application:get_env(ekka, Key, 0) of
-                N when N > 0 ->
-                    ok = application:set_env(ekka, Key, N - 1),
-                    {error, unavailable};
-                _ ->
-                    meck:passthrough([Reports, Ref])
-            end
-        end]).
 
 expect_heal_called(Node, Timeout) ->
     receive

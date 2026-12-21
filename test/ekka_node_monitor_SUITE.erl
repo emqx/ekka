@@ -204,6 +204,54 @@ t_confirm_before_merge_requires_conflicting_split(_Config) ->
         ok = meck:unload(ekka_mnesia)
     end.
 
+t_report_retry_log_tracks_stable_causes(_Config) ->
+    inject_partition(node()),
+    ekka_node_monitor ! confirm_partition,
+    EventRef = receive {autoheal_msg, {report_partition, _, Event}} -> Event
+               after 1000 -> ct:fail(no_initial_report)
+               end,
+    Test = self(),
+    Filter = fun
+        (#{level := Level, msg := {"Ekka(Monitor): event=autoheal_report " ++ _, [_, L, _, Cause | _]}}, _)
+          when Cause =:= report_failed; Cause =:= report_rejected ->
+            Test ! {retry_log, Level, L, Cause},
+            ignore;
+        (_, _) -> ignore
+    end,
+    Send = fun(Leader, Result) ->
+        ekka_node_monitor ! {report_result, make_ref(), Leader, EventRef, [node()], Result}
+    end,
+    ok = logger:add_primary_filter(?MODULE, {Filter, undefined}),
+    try
+        A = 'first@127.0.0.1',
+        B = 'second@127.0.0.1',
+        Data = binary:copy(<<"x">>, 65536),
+        lists:foreach(fun(_) ->
+            Send(A, {badrpc, {'EXIT', {noproc, {gen_server, call, [make_ref(), Data]}}}}),
+            Send(A, {badrpc, timeout}),
+            Send(A, {error, {unexpected_reply, make_ref(), Data}})
+        end, [1, 2]),
+        {A, [_], Seen} = retry_log_state(),
+        ?assertEqual([{report_failed, noproc}, {report_failed, timeout}, {report_rejected, other}],
+                     lists:sort(maps:keys(Seen))),
+        ?assert(lists:all(fun is_integer/1, maps:values(Seen))),
+        Send(B, {badrpc, timeout}),
+        {B, [_], _} = retry_log_state(),
+        ?assertEqual([{critical, A, report_failed}, {critical, A, report_failed},
+                      {critical, A, report_rejected}, {critical, B, report_failed}],
+                     [{Level, Leader, Cause} || {retry_log, Level, Leader, Cause} <-
+                         element(2, process_info(self(), messages))]),
+        ok = clear_partitions(),
+        ?assertEqual(undefined, retry_log_state())
+    after
+        ok = logger:remove_primary_filter(?MODULE)
+    end.
+
+retry_log_state() ->
+    _ = ekka_node_monitor:partitions(),
+    {dictionary, Dict} = process_info(whereis(ekka_node_monitor), dictionary),
+    proplists:get_value({ekka_node_monitor, retry_log}, Dict).
+
 t_confirm_retries_until_leader_ekka_available(_Config) ->
     DownLeader = 'fake-leader@127.0.0.1',
     ok = set_mocks(#{leader => DownLeader}),
