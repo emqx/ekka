@@ -194,9 +194,12 @@ reconcile(Grant) ->
         {error, Reason} -> {wait, Reason}
     end.
 
-%% A concurrent permanent start must not tear down the writer on rejection.
+%% Shutdown and failed permanent starts must not tear down the expiry writer.
 await_evidence() ->
-    with_rejection_lock(fun() -> ok end).
+    case status() of
+        ok -> ok;
+        {error, _} -> with_rejection_lock(fun() -> ok end)
+    end.
 
 with_rejection_lock(Fun) ->
     global:trans({?REJECTED, self()}, Fun, [node()]).
