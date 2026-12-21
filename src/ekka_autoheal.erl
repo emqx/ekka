@@ -1155,8 +1155,7 @@ log_worker_finish({Id, Kind, Targets, Start}, Result) ->
             {warning, partial, unresolved_targets, ""};
         ok -> {warning, done, none, ""};
         no_targets -> {warning, no_targets, no_remaining_targets, ""};
-        handed_off -> {warning, handed_off, none, ""};
-        _ -> {warning, unconfirmed, unexpected_result, ""}
+        handed_off -> {warning, handed_off, none, ""}
     end,
     Extra = case Unresolved of
         [] -> "";
