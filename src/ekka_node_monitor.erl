@@ -64,6 +64,7 @@
 -define(REPORT_TIMEOUT, 5000).
 -define(REPORT_CALL_TIMEOUT, 4000).
 -define(VALIDATION(Node), {?MODULE, validating, Node}).
+-define(VALIDATION_LOG(Node), {?MODULE, validation_log, Node}).
 -define(VALIDATION_TIMEOUT, 2000).
 -define(HEAL_CALL_TIMEOUT, 9000).
 -define(LOG(Level, Format, Args),
@@ -259,7 +260,7 @@ handle_info({nodeup, Node, _Info}, State) ->
     {noreply, State};
 
 handle_info({nodedown, Node, _Info}, State) ->
-    erase(?VALIDATION(Node)),
+    clear_validation(Node),
     ekka_membership:node_down(Node),
     run_after(3000, {suspect, Node}),
     {noreply, State};
@@ -400,8 +401,12 @@ heartbeat(Node) ->
 validate_partition(Node) ->
     case lists:member(Node, nodes()) of
         true -> request_identity(Node);
-        false -> erase(?VALIDATION(Node))
+        false -> clear_validation(Node)
     end.
+
+clear_validation(Node) ->
+    erase(?VALIDATION_LOG(Node)),
+    erase(?VALIDATION(Node)).
 
 request_identity(Node) ->
     Ref = make_ref(),
@@ -420,14 +425,14 @@ request_identity(Node) ->
 validated(Node, Ref, Reply, State) ->
     case ekka_member_admission:check_peer(Node, Reply) of
         valid ->
-            erase(?VALIDATION(Node)),
+            clear_validation(Node),
             partition(Node, State);
         unknown ->
-            log_retry(member_identity_unknown, [Node]),
+            log_retry(?VALIDATION_LOG(Node), member_identity_unknown, [Node]),
             erlang:send_after(?CONFIRM_DELAY, self(), {retry_validation, Node, Ref}),
             {noreply, State};
         Result ->
-            erase(?VALIDATION(Node)),
+            clear_validation(Node),
             ?LOG(warning, "Not reporting partition with ~p: ~p member identity", [Node, Result]),
             {noreply, State}
     end.
@@ -554,7 +559,7 @@ handle_report_result(Leader, EventRef, Partitions, Result) ->
         {error, not_leader} ->
             schedule_retry(Partitions, {not_leader, Leader});
         {error, disabled} ->
-            schedule_retry(Partitions, autoheal_disabled);
+            schedule_retry(Partitions, {autoheal_disabled, Leader});
         {badrpc, {'EXIT', {undef, [{?MODULE, report_partition, _, _} | _]}}} ->
             Generation = case ekka_membership:lookup_member(Leader) of
                              #member{guid = G} -> G;
@@ -565,7 +570,9 @@ handle_report_result(Leader, EventRef, Partitions, Result) ->
                 LegacyReport -> ok;
                 _ ->
                     put(?LAST_REPORT_KEY, LegacyReport),
-                    cast(Leader, {report_partition, node()})
+                    cast(Leader, {report_partition, node()}),
+                    ?LOG(warning, "event=autoheal_report node=~p leader=~p partitions=~0p "
+                         "result=sent reason=legacy", [node(), Leader, Partitions])
             end,
             ensure_retry();
         {badrpc, Reason} ->
@@ -575,13 +582,13 @@ handle_report_result(Leader, EventRef, Partitions, Result) ->
     end.
 
 log_delivered(Leader, Generation, Partitions) ->
-    erase(?RETRY_LOG_KEY),
-    case get(?REPORTED_GEN_KEY) of
-        {Leader, Generation} ->
-            ok;
+    Report = {Leader, Generation, episode(), Partitions},
+    case {put(?REPORTED_GEN_KEY, Report), erase(?RETRY_LOG_KEY)} of
+        {Report, undefined} -> ok;
         _ ->
-            put(?REPORTED_GEN_KEY, {Leader, Generation}),
-            ?LOG(info, "Leader ~s accepted the partition report: ~p", [Leader, Partitions])
+            ?LOG(warning, "event=autoheal_report node=~p leader=~p partitions=~0p "
+                 "result=accepted Leader ~s accepted the partition report: ~0p",
+                 [node(), Leader, Partitions, Leader, Partitions])
     end.
 
 report_ref(Partitions) ->
@@ -598,30 +605,41 @@ episode() ->
     end.
 
 schedule_retry(Partitions, Reason) ->
-    log_retry(Reason, Partitions),
+    log_retry(?RETRY_LOG_KEY, Reason, Partitions),
     ensure_retry().
 
-%% Log the first occurrence and then at most once per interval for as long as
-%% the same condition persists.
-log_retry(Reason, Partitions) ->
+log_retry(LogKey, Reason, Partitions) ->
     Now = erlang:monotonic_time(millisecond),
-    Seen = case get(?RETRY_LOG_KEY) of
-               undefined -> #{};
-               Map -> Map
-           end,
-    case maps:get(Reason, Seen, undefined) of
-        undefined ->
-            put(?RETRY_LOG_KEY, Seen#{Reason => Now}),
-            ?LOG(critical, "Cannot report the partitions ~p (~0p); retrying",
-                 [Partitions, Reason]);
-        Last when Now - Last >= ?RETRY_LOG_INTERVAL ->
-            put(?RETRY_LOG_KEY, Seen#{Reason => Now}),
-            ?LOG(warning, "Still cannot report the partitions ~p (~0p); retrying",
-                 [Partitions, Reason]);
-        _ ->
-            ?LOG(debug, "Cannot report the partitions ~p (~0p); retrying",
-                 [Partitions, Reason])
+    {Cause, Leader, Detail} = case Reason of
+        {Tag, Target, Error} -> {Tag, Target, retry_error(Error)};
+        {Tag, Target} -> {Tag, Target, none};
+        Tag -> {Tag, undefined, none}
+    end,
+    Seen = case get(LogKey) of
+        {Leader, Partitions, Times} -> Times;
+        _ -> #{}
+    end,
+    Key = {Cause, Detail},
+    case maps:get(Key, Seen, undefined) of
+        Last when is_integer(Last), Now - Last < ?RETRY_LOG_INTERVAL ->
+            ok;
+        Previous ->
+            put(LogKey, {Leader, Partitions, Seen#{Key => Now}}),
+            {Level, Text} = case Previous of
+                undefined -> {critical, "Cannot report the partitions"};
+                _ -> {warning, "Still cannot report the partitions"}
+            end,
+            ?LOG(Level, "event=autoheal_report node=~p leader=~p partitions=~0p "
+                 "result=waiting reason=~p retry_interval_ms=~p ~s ~0p (~0P); retrying",
+                 [node(), Leader, Partitions, Cause, ?CONFIRM_DELAY, Text, Partitions, Reason, 7])
     end.
+
+%% Keep a finite set of retry keys without retaining RPC replies or stack arguments.
+retry_error({'EXIT', Error}) -> retry_error(Error);
+retry_error({error, Error}) -> retry_error(Error);
+retry_error({Tag, _}) -> retry_error(Tag);
+retry_error(Tag) when Tag =:= timeout; Tag =:= noproc; Tag =:= nodedown; Tag =:= undef -> Tag;
+retry_error(_) -> other.
 
 %% Retries are tracked in the process dictionary so that #state{} keeps its shape:
 %% Ekka is hot-upgraded by load_module only, without code_change.
