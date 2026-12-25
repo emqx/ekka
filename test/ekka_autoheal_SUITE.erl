@@ -142,7 +142,7 @@ t_legacy_listener_retry_continues_handoff(_Config) ->
     Setup = fun([A, B, _]) ->
         ok = watch_recovery_logs(A),
         ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
         end])
     end,
@@ -163,7 +163,7 @@ t_unconfirmed_reporter_stops_batch(_Config) ->
     Test = self(),
     Setup = fun([A, _, _]) ->
         ok = rpc:call(A, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             exit(unknown_heal_outcome)
         end])
     end,
@@ -312,7 +312,7 @@ t_reported_heal_retries_guard_refusal_in_complete_view(_Config) ->
     Setup = fun([N1, _N2, N3]) ->
         ok = watch_recovery_logs(N3),
         ok = rpc:call(N1, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             case persistent_term:get({?MODULE, refused_once}, false) of
                 false ->
                     persistent_term:put({?MODULE, refused_once}, true),
@@ -844,7 +844,7 @@ t_unconfirmed_peer_heal_blocks_last_step(_Config) ->
         ok = watch_recovery_logs(Leader),
         install_handoff_mock(N3),
         ok = rpc:call(N2, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             exit(unknown_heal_outcome)
         end])
     end,
@@ -2132,7 +2132,7 @@ mock_blocking_heal(Node, Test) ->
 install_blocking_heal(Node, Test) ->
     ok = rpc:call(Node, persistent_term, put, [{?MODULE, block}, true]),
     ok = rpc:call(Node, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-        Test ! {heal_called, node()},
+        notify_heal(Test),
         case persistent_term:get({?MODULE, block}, false) of
             true ->
                 persistent_term:put({?MODULE, block}, false),
@@ -2149,9 +2149,14 @@ mock_heal(Node, Test, Result) ->
         Key = {?MODULE, heal_attempts},
         Attempt = application:get_env(ekka, Key, 0) + 1,
         ok = application:set_env(ekka, Key, Attempt),
-        Test ! {heal_called, node()},
+        notify_heal(Test),
         Result(Attempt)
     end]).
+
+%% Queue each notification on the test node before the heal RPC returns.
+%% Direct messages from different peers may arrive out of order.
+notify_heal(Test) ->
+    erpc:call(node(Test), erlang, send, [Test, {heal_called, node()}]).
 
 expect_heals(Nodes) ->
     expect_heal_calls(Nodes),
