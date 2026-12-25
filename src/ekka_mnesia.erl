@@ -218,16 +218,19 @@ copy_schema(Node) ->
 
 %% @doc Force to delete schema.
 delete_schema() ->
+    delete_schema(fun() -> ok end).
+
+delete_schema(MarkJoin) ->
     %% OTP 24 reads the schema for backend suffixes before purging the directory.
     %% Run the local delete in this process so that read uses our lock requester.
     true = mnesia_schema:lock_schema(),
     try
-        delete_locked_schema()
+        delete_locked_schema(MarkJoin)
     after
         mnesia_schema:unlock_schema()
     end.
 
-delete_locked_schema() ->
+delete_locked_schema(MarkJoin) ->
     %% global tracks holders, not recursion depth. Keep a second holder across
     %% the internal read's unlock until the last schema file has been deleted.
     Owner = self(),
@@ -235,7 +238,7 @@ delete_locked_schema() ->
     receive
         {locked, Holder} ->
             try
-                delete_stopped_schema()
+                delete_stopped_schema(MarkJoin)
             after
                 Holder ! release,
                 receive
@@ -247,9 +250,11 @@ delete_locked_schema() ->
             {error, {schema_lock_unavailable, Reason}}
     end.
 
-delete_stopped_schema() ->
+delete_stopped_schema(MarkJoin) ->
     case ekka_member_snapshot:prepare_cleanup() of
         {ok, Cleanup} ->
+            %% Keep the original identity until cleanup is approved, but mark the join before deletion.
+            ensure_ok(MarkJoin()),
             case mnesia_schema:delete_schema2() of
                 ok -> ekka_member_snapshot:after_delete(Cleanup);
                 Error -> Error
@@ -483,10 +488,10 @@ lock_holders(Node) ->
 do_join(Node, Source, Id, Previous, Joined) ->
     ensure_ok(ensure_stopped()),
     ensure_ok(filelib:ensure_dir(filename:join(data_dir(), "schema.DAT"))),
-    ensure_ok(ekka_member_snapshot:begin_join(Source, Id)),
+    MarkJoin = fun() -> ekka_member_snapshot:begin_join(Source, Id) end,
     ?LOG(notice, "Joining cluster ~p via ~p from ~p; previous decision: ~p, directory: ~ts",
          [Id, Node, node(), Previous, data_dir()]),
-    ensure_ok(delete_schema()),
+    ensure_ok(delete_schema(MarkJoin)),
     ensure_ok(start_and_wait()),
     %% The owner and its marker disappear together even if the join is killed.
     Tab = ets:new(ekka_join_copy, [named_table, protected]),

@@ -20,7 +20,8 @@ all() ->
      t_direct_receipt, t_reconnected_worker, t_conflicting_notification, t_recovery_cleanup_failed,
      t_finalizer_missing_receipt, t_finalizer_aborted, t_permanent_receipt_loss,
      t_join_nested_undef, t_duplicate_join_admission, t_join_during_removal,
-     t_replacement, t_fresh_discovery, t_join_marker_failed, t_join_before_delete, t_join_after_delete,
+     t_replacement, t_fresh_discovery, t_join_cleanup_refused, t_join_marker_failed,
+     t_join_before_delete, t_join_after_delete,
      t_join_ram_copy, t_join_disc_copy, t_join_target_snapshot_failed, t_join_local_snapshot_failed,
      t_join_reply_lost, t_join_stale_ack, t_join_reject_history,
      t_isolated_upgrade, t_foreign_schema_preserved, t_interrupted_stale_removal,
@@ -277,8 +278,11 @@ t_copy_before_removal(Config) ->
     ?assertEqual(removed, phase(A,C)),
     ?assertEqual(removed, phase(A,Historical)).
 
+application_marker(Dir) ->
+    filename:join([Dir, "app_data", "marker"]).
+
 application_file(Node) ->
-    File = filename:join([erpc:call(Node, ekka_mnesia, data_dir, []), "app_data", "marker"]),
+    File = application_marker(erpc:call(Node, ekka_mnesia, data_dir, [])),
     ok = filelib:ensure_dir(File),
     ok = file:write_file(File, <<"retained">>),
     File.
@@ -1872,6 +1876,29 @@ t_join_reject_history(Config) ->
     ?assertEqual({error, unclean_join_source}, erpc:call(B, ekka, join, [C])),
     ?assertEqual(Id, cookie(B)),
     ?assert(ekka:is_running(B, ekka)),
+    ?assertEqual(removed, phase(B, C)).
+
+refuse_cleanup(preflight, _) -> ok;
+refuse_cleanup(before_delete, _) -> {error, cleanup_refused};
+refuse_cleanup(after_delete, Dir) -> file:delete(application_marker(Dir)).
+
+t_join_cleanup_refused(Config) ->
+    {B, C} = replacement(Config),
+    Id = cookie(C),
+    await_inventory(C, Id, #{C => {active, 1}}, []),
+    Before = erpc:call(C, ekka_member_snapshot, read, []),
+    Marker = application_file(C),
+    Schema = filename:join(erpc:call(C, ekka_mnesia, data_dir, []), "schema.DAT"),
+    ok = erpc:call(C, ekka, callback, [schema_cleanup, fun ?MODULE:refuse_cleanup/2]),
+    ?assertEqual({error, cleanup_refused}, erpc:call(C, ekka, join, [B])),
+    ?assertEqual(no, erpc:call(C, mnesia, system_info, [is_running])),
+    ?assert(filelib:is_regular(Schema)),
+    ?assertEqual({ok, <<"retained">>}, file:read_file(Marker)),
+    ?assertEqual(Before, erpc:call(C, ekka_member_snapshot, inspect, [])),
+    ok = ekka_ct:stop_slave(C),
+    C = restart_vm(C),
+    ok = erpc:call(C, ekka, start, []),
+    ?assertEqual(Id, cookie(C)),
     ?assertEqual(removed, phase(B, C)).
 
 t_join_marker_failed(Config) ->
