@@ -182,6 +182,33 @@ t_handle_unexpected(_) ->
 %% Partition confirmation retries
 %%--------------------------------------------------------------------
 
+t_prune_removed_partitions(_) ->
+    Former = 'former@127.0.0.1',
+    Current = 'current@127.0.0.1',
+    ok = meck:new(ekka_mnesia, [passthrough]),
+    try
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, [node(), Current, Former]),
+        inject_partition(Former),
+        inject_partition(Current),
+        Both = lists:sort([Former, Current]),
+        ?assertEqual(Both, ekka_node_monitor:partitions()),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, []),
+        ?assertEqual(Both, ekka_node_monitor:partitions()),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, meck:raise(error, unavailable)),
+        ?assertEqual(Both, ekka_node_monitor:partitions()),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, [node(), Current]),
+        ?assertEqual([Current], ekka_node_monitor:partitions()),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, [node()]),
+        ekka_node_monitor ! confirm_partition,
+        _ = sys:get_state(ekka_node_monitor),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, [node(), Current, Former]),
+        ?assertEqual([], ekka_node_monitor:partitions()),
+        receive {autoheal_msg, _} -> ct:fail(stale_partition_report) after 0 -> ok end
+    after
+        [ekka_node_monitor ! {mnesia_system_event, {mnesia_up, N}} || N <- [Current, Former]],
+        ok = meck:unload(ekka_mnesia)
+    end.
+
 t_confirm_before_merge_requires_conflicting_split(_Config) ->
     Peer = 'peer@127.0.0.1',
     Other = 'other@127.0.0.1',
@@ -189,6 +216,7 @@ t_confirm_before_merge_requires_conflicting_split(_Config) ->
     ok = meck:new(ekka_mnesia, [passthrough]),
     try
         ok = meck:expect(ekka_mnesia, cluster_view, fun() -> {[node()], [Other, Peer]} end),
+        ok = meck:expect(ekka_mnesia, schema_nodes, 0, [node(), Other, Peer]),
         inject_partition(Peer),
         Members = lists:sort([node(), Other, Peer, Joiner]),
         %% The joiner alone differs, the split is one-sided, or only Other disagrees.

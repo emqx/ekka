@@ -171,9 +171,11 @@ init([]) ->
 handle_call({extend_autoclean, From, To}, _From, State = #state{autoclean = Autoclean}) ->
     {reply, ok, State#state{autoclean = ekka_autoclean:extend(From, To, Autoclean)}};
 
-handle_call(autoheal_status, _From, #state{partitions = Ps, autoheal = Heal} = State) ->
+handle_call(autoheal_status, _From, State0) ->
+    #state{partitions = Ps, autoheal = Heal} = State = prune_partitions(State0),
     {reply, ekka_autoheal:status(Ps, Heal), State};
-handle_call(partitions, _From, State = #state{partitions = Partitions}) ->
+handle_call(partitions, _From, State0) ->
+    #state{partitions = Partitions} = State = prune_partitions(State0),
     {reply, Partitions, State};
 
 handle_call({report_partition, Reporter, EventRef}, _From,
@@ -286,15 +288,7 @@ handle_info({mnesia_system_event, {mnesia_up, Node}},
         false -> ok;
         true -> ekka_membership:partition_healed(Node)
     end,
-    case lists:delete(Node, Partitions) of
-        [] ->
-            erase(?LAST_REPORT_KEY),
-            cancel_retry(),
-            {noreply, State#state{partitions = []}};
-        Remaining ->
-            maybe_resume_retry(Remaining),
-            {noreply, State#state{partitions = Remaining}}
-    end;
+    {noreply, remaining_partitions(lists:delete(Node, Partitions), State)};
 
 handle_info({mnesia_system_event, {mnesia_down, Node}}, State) ->
     ekka_membership:mnesia_down(Node),
@@ -337,24 +331,26 @@ handle_info({timeout, Ref, confirm_partition}, State) when is_reference(Ref) ->
     end;
 
 %% A join must not accelerate confirmation of an unrelated partition.
-handle_info({confirm_partition, Peers}, State = #state{partitions = Partitions}) ->
+handle_info({confirm_partition, Peers}, State0) ->
+    #state{partitions = Partitions} = State = prune_partitions(State0),
     case ordsets:is_disjoint(Peers, Partitions) of
         true -> {noreply, State};
-        false -> handle_info(confirm_partition, State)
+        false -> {noreply, confirm_partition(Partitions, State)}
     end;
 
 %% Confirm if we should report the partitions
-handle_info(confirm_partition, State = #state{partitions = []}) ->
-    cancel_retry(),
-    {noreply, State};
-
-handle_info(confirm_partition, State = #state{partitions = Partitions}) ->
-    {noreply, confirm_partition(Partitions, State)};
+handle_info(confirm_partition, State0) ->
+    #state{partitions = Partitions} = State = prune_partitions(State0),
+    case Partitions of
+        [] -> cancel_retry(), {noreply, State};
+        _ -> {noreply, confirm_partition(Partitions, State)}
+    end;
 
 handle_info({autoheal, Msg}, State) ->
     {noreply, autoheal_handle_msg(Msg, State)};
 
-handle_info(heartbeat, State) ->
+handle_info(heartbeat, State0) ->
+    State = prune_partitions(State0),
     lists:foreach(fun heartbeat/1, ekka_mnesia:cluster_nodes(all) -- [node()]),
     %% A monitor reloaded over an existing partition may have lost its retry timer.
     maybe_resume_retry(State#state.partitions),
@@ -450,6 +446,27 @@ partition(Node, State = #state{partitions = Partitions}) ->
     %% A fresh Mnesia event can arrive while the same peer is still listed.
     put(?EPISODE_KEY, make_ref()),
     {noreply, State#state{partitions = NewPartitions}}.
+
+%% A peer removed while offline never sends mnesia_up. Keep disconnected schema members.
+prune_partitions(#state{partitions = []} = State) -> State;
+prune_partitions(#state{partitions = Peers} = State) ->
+    try
+        yes = mnesia:system_info(is_running),
+        Nodes = ekka_mnesia:schema_nodes(),
+        true = lists:member(node(), Nodes),
+        [P || P <- Peers, lists:member(P, Nodes)]
+    of
+        Peers -> State;
+        Remaining -> remaining_partitions(Remaining, State)
+    catch _:_ -> State end.
+
+remaining_partitions([], State) ->
+    erase(?LAST_REPORT_KEY),
+    cancel_retry(),
+    State#state{partitions = []};
+remaining_partitions(Peers, State) ->
+    maybe_resume_retry(Peers),
+    State#state{partitions = Peers}.
 
 %% TODO: This function triggers a bug in dialyzer, where it forgets about some record fields.
 -dialyzer({nowarn_function, [ensure_heartbeat/1]}).

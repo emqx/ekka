@@ -49,6 +49,23 @@ t_status(_) ->
     _ = erlang:cancel_timer(Timer),
     ?assertEqual({healing, idle}, ekka_autoheal:status([], Scheduled)).
 
+t_removed_partition_peer(_) ->
+    [A, B] = Nodes = lists:map(fun start_slave_node/1, [stale_a, stale_b]),
+    try
+        ok = erpc:call(B, ekka, join, [A]),
+        ok = disable_autoheal(A),
+        ok = inject_partition(A, B),
+        ok = ekka_ct:stop_slave(B),
+        ok = wait_until(fun() -> erpc:call(A, ekka_mnesia, running_nodes, []) =:= [A] end, 100),
+        ?assertEqual([B], erpc:call(A, ekka_node_monitor, partitions, [])),
+        ok = erpc:call(A, ekka, force_leave, [B]),
+        ok = erpc:call(A, application, set_env, [ekka, cluster_autoheal, true]),
+        ?assertEqual({on, idle}, erpc:call(A, ekka_node_monitor, autoheal_status, [])),
+        ?assertEqual([], erpc:call(A, ekka_node_monitor, partitions, []))
+    after
+        [ekka_ct:stop_slave(N) || N <- Nodes, lists:member(N, nodes())]
+    end.
+
 t_autoheal(_Config) ->
     [N1,N2,N3] = Nodes = lists:map(fun start_slave_node/1, [n1,n2,n3]),
     try
