@@ -38,12 +38,27 @@ end_per_suite(_Config) ->
 t_enabled(_Config) ->
     {true, 2000} = ekka_autoheal:enabled().
 
+t_status(_) ->
+    ?assertEqual({on, idle}, ekka_node_monitor:autoheal_status()),
+    Heal = ekka_autoheal:init(),
+    ?assertEqual({healing, idle}, ekka_autoheal:status([peer], Heal)),
+    ?assertEqual({healing, running}, ekka_autoheal:status([], setelement(4, Heal, self()))),
+    Timer = erlang:start_timer(60000, self(), test),
+    Scheduled = setelement(5, Heal, Timer),
+    ?assertMatch({healing, {scheduled, _}}, ekka_autoheal:status([], Scheduled)),
+    _ = erlang:cancel_timer(Timer),
+    ?assertEqual({healing, idle}, ekka_autoheal:status([], Scheduled)).
+
 t_autoheal(_Config) ->
     [N1,N2,N3] = Nodes = lists:map(fun start_slave_node/1, [n1,n2,n3]),
     try
         %% Create cluster
         ok = rpc:call(N2, ekka, join, [N1]),
         ok = rpc:call(N3, ekka, join, [N1]),
+        ok = erpc:call(N3, ekka, callback, [schema_cleanup, fun ekka_mnesia_SUITE:reject_cleanup/2]),
+        Marker = filename:join([rpc:call(N3, ekka_mnesia, data_dir, []), "app_data", "marker"]),
+        ok = filelib:ensure_dir(Marker),
+        ok = file:write_file(Marker, <<"before autoheal">>),
         ?check_trace(
             begin
                 %% Simulate netsplit
@@ -69,6 +84,7 @@ t_autoheal(_Config) ->
                 [N1,N2,N3] = rpc:call(N1, ekka, info, [running_nodes]),
                 [N1,N2,N3] = rpc:call(N2, ekka, info, [running_nodes]),
                 [N1,N2,N3] = rpc:call(N3, ekka, info, [running_nodes]),
+                ?assertEqual({ok, <<"before autoheal">>}, file:read_file(Marker)),
                 rpc:call(N1, ekka, leave, []),
                 rpc:call(N2, ekka, leave, []),
                 rpc:call(N3, ekka, leave, [])

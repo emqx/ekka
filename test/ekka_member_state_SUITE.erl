@@ -8,7 +8,7 @@
 
 all() ->
     [t_activation_barriers, t_activation_retry, t_prepared_restart, t_activation_during_autoclean,
-     t_member_state_identity, t_single_member_row,
+     t_member_state_identity, t_single_member_row, t_inventory,
      t_registration_order, t_retained_copy, t_copy_before_removal, t_aborted_online, t_repeated_removal_aborted,
      t_repeated_abort_initiator_down, t_detached_schema,
      t_independent_caller, t_online_guard_worker, t_prepare_busy, t_offline_leaving_event, t_rolling_activation, t_join_legacy_cluster,
@@ -277,17 +277,26 @@ t_copy_before_removal(Config) ->
     ?assertEqual(removed, phase(A,C)),
     ?assertEqual(removed, phase(A,Historical)).
 
+application_file(Node) ->
+    File = filename:join([erpc:call(Node, ekka_mnesia, data_dir, []), "app_data", "marker"]),
+    ok = filelib:ensure_dir(File),
+    ok = file:write_file(File, <<"retained">>),
+    File.
+
 t_aborted_online(Config) ->
     [A,B] = proplists:get_value(nodes, Config),
+    Marker = application_file(B),
     ok = erpc:call(A, meck, new, [ekka_mnesia,[passthrough,no_link]]),
     ok = erpc:call(A, meck, expect, [ekka_mnesia,del_schema_copy,fun(_) -> {error,injected_abort} end]),
     ?assertEqual({error,injected_abort}, erpc:call(A, ekka, force_leave, [B])),
     ?assertEqual(none, phase(A,B)),
+    ?assertEqual({ok, <<"retained">>}, file:read_file(Marker)),
     ?assert(ekka:is_running(B, ekka)),
     ?assertEqual(running, erpc:call(A, ekka_cluster, status, [B])).
 
 t_cancel_before_prepare(Config) ->
     [A,C] = proplists:get_value(nodes, Config),
+    Marker = application_file(C),
     Sup = erpc:call(C, erlang, whereis, [ekka_sup]),
     ?assert(is_pid(Sup)),
     ok = erpc:call(C, meck, new, [ekka_cluster, [passthrough, no_link]]),
@@ -295,6 +304,7 @@ t_cancel_before_prepare(Config) ->
         Check = fun() -> ekka_member_state:phase(C) =:= Previous end,
         ?assertEqual(ignore, erpc:call(A, ekka_cluster, force_leave, [C, Check])),
         ?assertEqual(Previous, phase(A,C)),
+        ?assertEqual({ok, <<"retained">>}, file:read_file(Marker)),
         ?assertEqual(true, erpc:call(A, ekka_member_state, member, [C])),
         ?assertEqual(0, erpc:call(C, meck, num_calls, [ekka_cluster, prepare, [leave]])),
         ?assertEqual(Sup, erpc:call(C, erlang, whereis, [ekka_sup]))
@@ -1219,6 +1229,20 @@ assert_server(N) ->
     end || {Item, Expected} <- [{type, set}, {record_name, Tab}, {storage_type, disc_copies},
                                 {local_content, false}, {attributes, [node, state, generation, attempt, extra]}]].
 
+t_inventory(Config) ->
+    [A, B] = proplists:get_value(nodes, Config),
+    Id = erpc:call(A, mnesia, table_info, [schema, cookie]),
+    Members = #{A => {active, 1}, B => {active, 1}},
+    await_inventory(A, Id, Members, []),
+    ?assertNot(erpc:call(A, ekka_mnesia, initial_schema, [])),
+    hold_expiry(B),
+    ok = erpc:call(A, ekka_member_state, register_pending, [B, make_ref()]),
+    ?assertEqual(unconfirmed, erpc:call(A, ekka_member_state, inventory, [])).
+
+await_inventory(Node, Id, Members, Rejoining) ->
+    Expected = {ok, #{cluster_id => Id, members => Members, rejoining => Rejoining}},
+    await(fun() -> erpc:call(Node, ekka_member_state, inventory, []) =:= Expected end).
+
 t_single_member_row(Config) ->
     [A, B] = Nodes = proplists:get_value(nodes, Config),
     Tab = ekka_member_state,
@@ -1278,8 +1302,17 @@ relay_writes(Test) ->
         stop -> ok
     end.
 
+activation_notice(Id, Members) ->
+    {ok, Test} = application:get_env(ekka, activation_test),
+    Test ! {activated, self(), Id, Members},
+    receive release -> ok after 10000 -> error(activation_callback_timeout) end.
+
 t_activation_barriers(Config) ->
     [A, B, C] = Nodes = proplists:get_value(nodes, Config),
+    [begin
+        ok = erpc:call(N, application, set_env, [ekka, activation_test, self()]),
+        ok = erpc:call(N, ekka, callback, [membership_enabled, fun ?MODULE:activation_notice/2])
+    end || N <- Nodes],
     Temp = filename:join(erpc:call(A, ekka_mnesia, data_dir, []), "ekka_member_snapshot.tmp"),
     ok = file:make_dir(Temp),
     enable_callbacks(A),
@@ -1298,8 +1331,8 @@ t_activation_barriers(Config) ->
     Parent = self(),
     ok = erpc:call(C, meck, new, [file, [unstick, passthrough, no_link]]),
     ok = erpc:call(C, meck, expect, [file, rename, fun(From, To) ->
-        case To of
-            File ->
+        case To =:= File andalso put(pause_first_snapshot, true) =:= undefined of
+            true ->
                 Parent ! {renaming, self()},
                 receive release -> ok after 15000 -> error(rename_timeout) end;
             _ -> ok
@@ -1321,7 +1354,15 @@ t_activation_barriers(Config) ->
     after Server ! release end,
     await_enabled(A),
     ok = erpc:call(C, meck, unload, [file]),
-    assert_initial(Nodes).
+    Id = cookie(A),
+    Members = lists:sort(Nodes),
+    Worker = receive {activated, Pid, Id, Members} -> Pid after 3000 -> ct:fail(no_activation) end,
+    try
+        ?assertNotEqual(Worker, erpc:call(node(Worker), erlang, whereis, [ekka_member_state])),
+        [maintain(N) || N <- Nodes],
+        assert_initial(Nodes),
+        receive {activated, _, _, _} -> ct:fail(repeated_activation) after 200 -> ok end
+    after Worker ! release end.
 
 t_activation_during_autoclean(Config) ->
     [A,B,C] = proplists:get_value(nodes, Config),
@@ -1800,6 +1841,8 @@ t_replacement(Config) ->
     {ok, {_, C, removed, 2, {Ref, removed}, _}} = erpc:call(B, ekka_member_state, lookup, [C]),
     Standalone = cookie(C),
     Id = cookie(B),
+    await_inventory(B, Id, #{B => {active, 1}, C => {removed, 2}}, []),
+    ?assertNot(erpc:call(B, ekka_mnesia, initial_schema, [])),
     ?assertEqual({error, {explicit_join_required, C}}, erpc:call(C, ekka_cluster, join, [B, auto])),
     ?assertEqual(Standalone, cookie(C)),
     ?assert(ekka:is_running(C, ekka)),
@@ -1809,7 +1852,10 @@ t_replacement(Config) ->
     ?assertMatch({ok, #{local_generation := 3, cluster_id := Id, joining := false}},
                  erpc:call(C, ekka_member_snapshot, read, [])),
     ?assertEqual({required, 3}, erpc:call(C, ekka_member_state, cleanup, [C])),
+    Members = #{B => {active, 1}, C => {active, 3}},
+    await_inventory(B, Id, Members, [C]),
     ok = erpc:call(C, ekka_member_state, confirm_cleanup, [3]),
+    await_inventory(B, Id, Members, []),
     ?assertEqual(ready, erpc:call(B, ekka_member_state, cleanup, [C])),
     ?assertEqual({error, {already_in_cluster, B}}, erpc:call(C, ekka, join, [B])),
     {B, C} = replacement(Config),
@@ -1861,7 +1907,7 @@ interrupted_join(Stage, Config) ->
                       fun(S, Id) -> ok = meck:passthrough([S, Id]), Pause() end);
         after_delete ->
             join_hook(C, ekka_member_snapshot, after_delete,
-                      fun() -> ok = meck:passthrough([]), Pause() end);
+                      fun(Cleanup) -> ok = meck:passthrough([Cleanup]), Pause() end);
         ram_copy ->
             join_hook(C, mnesia, change_table_copy_type,
                       fun(schema, _, disc_copies) -> Pause();

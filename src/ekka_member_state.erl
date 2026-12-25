@@ -12,7 +12,7 @@
 
 -export([lookup/1, rows/0, finish/3, decision/1, pending/1, receipt/3, legacy_operation/2, sync/1, repair_locked/1]).
 -export([join_source/1, join_target/2, commit_join/4, cleanup/1, confirm_cleanup/1, local_decision/1]).
--export([diagnostics/1, removed_generation/1]).
+-export([diagnostics/1, inventory/0, removed_generation/1]).
 
 -include("ekka.hrl").
 
@@ -403,8 +403,13 @@ commit_activation(Schema) ->
         end
     end) of
         {atomic, ok} ->
-            logger:notice("Member protocol enabled: cluster=~p members=~p",
-                          [mnesia:table_info(schema, cookie), Schema]),
+            Id = mnesia:table_info(schema, cookie),
+            logger:notice("Member protocol enabled: cluster=~p members=~p", [Id, Schema]),
+            %% Only the coordinator that committed the transition notifies the application.
+            case ekka:callback(membership_enabled) of
+                {ok, Notify} -> spawn(fun() -> Notify(Id, Schema) end);
+                undefined -> ok
+            end,
             enabled;
         {atomic, pending} -> pending;
         {aborted, Reason} ->
@@ -490,6 +495,38 @@ checked_row([Row]) ->
         false -> unavailable
     end;
 checked_row([]) -> missing.
+
+%% A local view is usable only if it agrees with the durable snapshot and
+%% the current schema. Do not fall back to a remote table during a split.
+-spec inventory() -> {ok, #{cluster_id := term(), members := map(), rejoining := [node()]}} | unconfirmed.
+inventory() ->
+    try
+        enabled = protocol(),
+        true = local_ready(),
+        ok = ekka_member_admission:status(),
+        Id = mnesia:table_info(schema, cookie),
+        {ok, #{cluster_id := Id, joining := false, local_generation := Gen,
+               members := Saved}} = ekka_member_snapshot:read(),
+        {active, Gen} = maps:get(node(), Saved),
+        true = map_size(Saved) =:= ets:info(?MODULE, size),
+        Active = lists:sort([N || {N, {active, _}} <- maps:to_list(Saved)]),
+        Active = lists:sort(ekka_mnesia:schema_nodes()),
+        Rejoining = maps:fold(fun check_member/3, [], Saved),
+        {ok, #{cluster_id => Id, members => Saved, rejoining => Rejoining}}
+    catch _:_ -> unconfirmed end.
+
+check_member(N, Decision, Acc) ->
+    {ok, Row} = local_lookup(N),
+    Decision = decision(Row),
+    case Row of
+        #ekka_member_state{attempt = {_, pending}} -> throw(pending);
+        #ekka_member_state{state = active, generation = G} when G > 1 ->
+            case cleanup_status(Row) of
+                ready -> Acc;
+                _ -> [N | Acc]
+            end;
+        _ -> Acc
+    end.
 
 local_decision(Node) ->
     case local_lookup(Node) of
@@ -674,16 +711,18 @@ confirmed(#ekka_member_state{node = Node, generation = G} = Row) ->
 
 cleanup(Node) ->
     case lookup(Node) of
-        {ok, #ekka_member_state{attempt = {_, pending}}} -> {error, pending};
-        {ok, #ekka_member_state{state = active, generation = G, extra = Extra} = Row} ->
-            case confirmed(Row) of
-                false -> {error, member_decision_unconfirmed};
-                true when G =:= 1; map_get(cleaned_generation, Extra) =:= G -> ready;
-                true -> {required, G}
-            end;
-        {ok, _} -> {error, removed};
+        {ok, Row} -> cleanup_status(Row);
         Reason -> {error, Reason}
     end.
+
+cleanup_status(#ekka_member_state{attempt = {_, pending}}) -> {error, pending};
+cleanup_status(#ekka_member_state{state = active, generation = G, extra = Extra} = Row) ->
+    case confirmed(Row) of
+        false -> {error, member_decision_unconfirmed};
+        true when G =:= 1; map_get(cleaned_generation, Extra) =:= G -> ready;
+        true -> {required, G}
+    end;
+cleanup_status(_) -> {error, removed}.
 
 confirm_cleanup(G) ->
     transaction(fun() ->

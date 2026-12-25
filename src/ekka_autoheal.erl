@@ -21,6 +21,7 @@
 -export([ init/0
         , enabled/0
         , proc/1
+        , status/2
         , handle_msg/2
         , start_heal_cluster/3
         , start_continue_heal/5
@@ -78,6 +79,28 @@ enabled() ->
         true  -> {true, ?DEFAULT_DELAY};
         Delay when is_integer(Delay) ->
             {true, Delay}
+    end.
+
+%% A partition alone does not mean a repair is running or scheduled.
+status(Partitions, Heal) ->
+    Mode = case {enabled(), Heal} of
+        {false, undefined} -> off;
+        {false, #autoheal{proc = undefined, timer = undefined}} -> off;
+        {{true, _}, #autoheal{proc = undefined, timer = undefined}} when Partitions =:= [] -> on;
+        _ -> healing
+    end,
+    {Mode, activity(Heal)}.
+
+activity(undefined) -> idle;
+activity(#autoheal{proc = Pid, timer = Timer}) ->
+    case is_pid(Pid) andalso is_process_alive(Pid) of
+        true -> running;
+        false when is_reference(Timer) ->
+            case erlang:read_timer(Timer) of
+                false -> idle;
+                Ms -> {scheduled, Ms}
+            end;
+        false -> idle
     end.
 
 proc(undefined) -> undefined;
