@@ -38,12 +38,44 @@ end_per_suite(_Config) ->
 t_enabled(_Config) ->
     {true, 2000} = ekka_autoheal:enabled().
 
+t_status(_) ->
+    ?assertEqual({on, idle}, ekka_node_monitor:autoheal_status()),
+    Heal = ekka_autoheal:init(),
+    ?assertEqual({healing, idle}, ekka_autoheal:status([peer], Heal)),
+    ?assertEqual({healing, running}, ekka_autoheal:status([], setelement(4, Heal, self()))),
+    Timer = erlang:start_timer(60000, self(), test),
+    Scheduled = setelement(5, Heal, Timer),
+    ?assertMatch({healing, {scheduled, _}}, ekka_autoheal:status([], Scheduled)),
+    _ = erlang:cancel_timer(Timer),
+    ?assertEqual({healing, idle}, ekka_autoheal:status([], Scheduled)).
+
+t_removed_partition_peer(_) ->
+    [A, B] = Nodes = lists:map(fun start_slave_node/1, [stale_a, stale_b]),
+    try
+        ok = erpc:call(B, ekka, join, [A]),
+        ok = disable_autoheal(A),
+        ok = inject_partition(A, B),
+        ok = ekka_ct:stop_slave(B),
+        ok = wait_until(fun() -> erpc:call(A, ekka_mnesia, running_nodes, []) =:= [A] end, 100),
+        ?assertEqual([B], erpc:call(A, ekka_node_monitor, partitions, [])),
+        ok = erpc:call(A, ekka, force_leave, [B]),
+        ok = erpc:call(A, application, set_env, [ekka, cluster_autoheal, true]),
+        ?assertEqual({on, idle}, erpc:call(A, ekka_node_monitor, autoheal_status, [])),
+        ?assertEqual([], erpc:call(A, ekka_node_monitor, partitions, []))
+    after
+        [ekka_ct:stop_slave(N) || N <- Nodes, lists:member(N, nodes())]
+    end.
+
 t_autoheal(_Config) ->
     [N1,N2,N3] = Nodes = lists:map(fun start_slave_node/1, [n1,n2,n3]),
     try
         %% Create cluster
         ok = rpc:call(N2, ekka, join, [N1]),
         ok = rpc:call(N3, ekka, join, [N1]),
+        ok = erpc:call(N3, ekka, callback, [schema_cleanup, fun ekka_mnesia_SUITE:reject_cleanup/2]),
+        Marker = filename:join([rpc:call(N3, ekka_mnesia, data_dir, []), "app_data", "marker"]),
+        ok = filelib:ensure_dir(Marker),
+        ok = file:write_file(Marker, <<"before autoheal">>),
         ?check_trace(
             begin
                 %% Simulate netsplit
@@ -69,6 +101,7 @@ t_autoheal(_Config) ->
                 [N1,N2,N3] = rpc:call(N1, ekka, info, [running_nodes]),
                 [N1,N2,N3] = rpc:call(N2, ekka, info, [running_nodes]),
                 [N1,N2,N3] = rpc:call(N3, ekka, info, [running_nodes]),
+                ?assertEqual({ok, <<"before autoheal">>}, file:read_file(Marker)),
                 rpc:call(N1, ekka, leave, []),
                 rpc:call(N2, ekka, leave, []),
                 rpc:call(N3, ekka, leave, [])
@@ -109,7 +142,7 @@ t_legacy_listener_retry_continues_handoff(_Config) ->
     Setup = fun([A, B, _]) ->
         ok = watch_recovery_logs(A),
         ok = rpc:call(B, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             {error, {application_restart_failed, {listener_start_retrying, eaddrinuse}}}
         end])
     end,
@@ -130,7 +163,7 @@ t_unconfirmed_reporter_stops_batch(_Config) ->
     Test = self(),
     Setup = fun([A, _, _]) ->
         ok = rpc:call(A, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             exit(unknown_heal_outcome)
         end])
     end,
@@ -279,7 +312,7 @@ t_reported_heal_retries_guard_refusal_in_complete_view(_Config) ->
     Setup = fun([N1, _N2, N3]) ->
         ok = watch_recovery_logs(N3),
         ok = rpc:call(N1, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             case persistent_term:get({?MODULE, refused_once}, false) of
                 false ->
                     persistent_term:put({?MODULE, refused_once}, true),
@@ -811,7 +844,7 @@ t_unconfirmed_peer_heal_blocks_last_step(_Config) ->
         ok = watch_recovery_logs(Leader),
         install_handoff_mock(N3),
         ok = rpc:call(N2, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-            Test ! {heal_called, node()},
+            notify_heal(Test),
             exit(unknown_heal_outcome)
         end])
     end,
@@ -2099,7 +2132,7 @@ mock_blocking_heal(Node, Test) ->
 install_blocking_heal(Node, Test) ->
     ok = rpc:call(Node, persistent_term, put, [{?MODULE, block}, true]),
     ok = rpc:call(Node, meck, expect, [ekka_cluster, heal, fun(shutdown_and_reboot) ->
-        Test ! {heal_called, node()},
+        notify_heal(Test),
         case persistent_term:get({?MODULE, block}, false) of
             true ->
                 persistent_term:put({?MODULE, block}, false),
@@ -2116,9 +2149,14 @@ mock_heal(Node, Test, Result) ->
         Key = {?MODULE, heal_attempts},
         Attempt = application:get_env(ekka, Key, 0) + 1,
         ok = application:set_env(ekka, Key, Attempt),
-        Test ! {heal_called, node()},
+        notify_heal(Test),
         Result(Attempt)
     end]).
+
+%% Queue each notification on the test node before the heal RPC returns.
+%% Direct messages from different peers may arrive out of order.
+notify_heal(Test) ->
+    erpc:call(node(Test), erlang, send, [Test, {heal_called, node()}]).
 
 expect_heals(Nodes) ->
     expect_heal_calls(Nodes),

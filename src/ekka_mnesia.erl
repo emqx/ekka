@@ -57,6 +57,8 @@
 
 %% Dir, schema and tables
 -export([ data_dir/0
+        , initial_schema/0
+        , schema_nodes/0
         , copy_schema/1
         , delete_schema/0
         , del_schema_copy/1
@@ -216,16 +218,19 @@ copy_schema(Node) ->
 
 %% @doc Force to delete schema.
 delete_schema() ->
+    delete_schema(fun() -> ok end).
+
+delete_schema(MarkJoin) ->
     %% OTP 24 reads the schema for backend suffixes before purging the directory.
     %% Run the local delete in this process so that read uses our lock requester.
     true = mnesia_schema:lock_schema(),
     try
-        delete_locked_schema()
+        delete_locked_schema(MarkJoin)
     after
         mnesia_schema:unlock_schema()
     end.
 
-delete_locked_schema() ->
+delete_locked_schema(MarkJoin) ->
     %% global tracks holders, not recursion depth. Keep a second holder across
     %% the internal read's unlock until the last schema file has been deleted.
     Owner = self(),
@@ -233,10 +238,7 @@ delete_locked_schema() ->
     receive
         {locked, Holder} ->
             try
-                case mnesia_schema:delete_schema2() of
-                    ok -> ekka_member_snapshot:after_delete();
-                    Error -> Error
-                end
+                delete_stopped_schema(MarkJoin)
             after
                 Holder ! release,
                 receive
@@ -246,6 +248,24 @@ delete_locked_schema() ->
             end;
         {'DOWN', Ref, process, Holder, Reason} ->
             {error, {schema_lock_unavailable, Reason}}
+    end.
+
+delete_stopped_schema(MarkJoin) ->
+    case ekka_member_snapshot:prepare_cleanup() of
+        {ok, Cleanup} ->
+            %% Keep the original identity until cleanup is approved, but mark the join before deletion.
+            ensure_ok(MarkJoin()),
+            case mnesia_schema:delete_schema2() of
+                ok -> ekka_member_snapshot:after_delete(Cleanup);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+prepare_delete(Action) ->
+    case ekka_member_snapshot:before_delete() of
+        ok -> Action();
+        Error -> Error
     end.
 
 hold_schema_lock(Owner) ->
@@ -352,7 +372,7 @@ admit_join(Node, Mode, Prepare, Joined) ->
         {ok, Id, Previous} ->
             case ekka_member_state:join_source(Id) of
                 {ok, Source} ->
-                    case Prepare() of
+                    case prepare_delete(Prepare) of
                         ok ->
                             try do_join(Node, Source, Id, Previous, Joined)
                             catch throw:{error, _} = Error -> Error
@@ -468,10 +488,10 @@ lock_holders(Node) ->
 do_join(Node, Source, Id, Previous, Joined) ->
     ensure_ok(ensure_stopped()),
     ensure_ok(filelib:ensure_dir(filename:join(data_dir(), "schema.DAT"))),
-    ensure_ok(ekka_member_snapshot:begin_join(Source, Id)),
+    MarkJoin = fun() -> ekka_member_snapshot:begin_join(Source, Id) end,
     ?LOG(notice, "Joining cluster ~p via ~p from ~p; previous decision: ~p, directory: ~ts",
          [Id, Node, node(), Previous, data_dir()]),
-    ensure_ok(delete_schema()),
+    ensure_ok(delete_schema(MarkJoin)),
     ensure_ok(start_and_wait()),
     %% The owner and its marker disappear together even if the join is killed.
     Tab = ets:new(ekka_join_copy, [named_table, protected]),
@@ -592,7 +612,7 @@ leave_cluster() ->
 leave_cluster(Node) when Node =/= node() ->
     case is_running_db_node(Node) of
         true ->
-            ensure_ok(ensure_stopped()),
+            ensure_ok(prepare_delete(fun ensure_stopped/0)),
             ensure_ok(rpc:call(Node, ?MODULE, del_schema_copy, [node()])),
             ensure_ok(delete_schema());
             %%ensure_ok(start()); %% restart?
@@ -644,6 +664,22 @@ connect(Node) ->
         {ok, []}     -> {error, {failed_to_connect_node, Node}};
         Error        -> Error
     end.
+
+%% Read the local schema directly, including during Mnesia startup.
+-spec schema_nodes() -> [node()].
+schema_nodes() ->
+    lists:append([mnesia:table_info(schema, K) || K <- [disc_copies, ram_copies, external_copies]]).
+
+%% OTP 24 changes the schema version on copy changes, including legacy Autoclean.
+-spec initial_schema() -> boolean().
+initial_schema() ->
+    Self = node(),
+    try
+        [Self] = schema_nodes(),
+        [Self] = mnesia:table_info(schema, disc_copies),
+        {_, Self} = mnesia:table_info(schema, cookie),
+        mnesia:table_info(schema, version) =:= {{2, 0}, []}
+    catch _:_ -> false end.
 
 %% @doc Running nodes.
 -spec(running_nodes() -> list(node())).

@@ -317,12 +317,74 @@ with_stopped_mnesia(Test) ->
         ok = ekka_ct:stop_slave(Node)
     end.
 
+reject_cleanup(Phase, Root) ->
+    {error, {rejected, Phase, Root}}.
+
+broken_cleanup(preflight, _) -> error(unavailable);
+broken_cleanup(before_delete, _) -> ok.
+
+cleanup(before_delete, Root) ->
+    true = filelib:is_regular(filename:join(Root, "schema.DAT")),
+    undefined = whereis(mnesia_monitor),
+    {ok, "app_data"};
+cleanup(after_delete, Root) ->
+    false = filelib:is_regular(filename:join(Root, "schema.DAT")),
+    Dir = filename:join(Root, "app_data"),
+    ok = file:delete(filename:join(Dir, "marker")),
+    file:del_dir(Dir).
+
+t_cleanup_preflight(_) ->
+    N = ekka_ct:start_slave(node, cleanup_preflight),
+    try
+        ok = erpc:call(N, ekka_mnesia, start, []),
+        Root = erpc:call(N, ekka_mnesia, data_dir, []),
+        ?assert(erpc:call(N, ekka_mnesia, initial_schema, [])),
+        ok = erpc:call(N, ekka, callback, [schema_cleanup, fun ?MODULE:reject_cleanup/2]),
+        Error = {error, {rejected, preflight, Root}},
+        Monitor = erpc:call(N, erlang, whereis, [mnesia_monitor]),
+        ?assert(is_pid(Monitor)),
+        ?assertEqual(Error, erpc:call(N, ekka_mnesia, join_cluster, [node()])),
+        ?assertEqual(Error, erpc:call(N, ekka_cluster, prepare, [leave])),
+        ?assertEqual(Monitor, erpc:call(N, erlang, whereis, [mnesia_monitor])),
+        ?assertEqual(missing, erpc:call(N, ekka_member_snapshot, read, [])),
+        ok = erpc:call(N, ekka_mnesia, ensure_stopped, []),
+        ?assertEqual({error, {rejected, before_delete, Root}},
+                     erpc:call(N, ekka_mnesia, delete_schema, [])),
+        ok = erpc:call(N, ekka, callback, [schema_cleanup, fun ?MODULE:broken_cleanup/2]),
+        ?assertEqual({error, {schema_cleanup_failed, preflight, error, unavailable}},
+                     erpc:call(N, ekka_member_snapshot, before_delete, [])),
+        ?assertEqual({error, {invalid_cleanup_result, before_delete, ok}},
+                     erpc:call(N, ekka_mnesia, delete_schema, [])),
+        ?assert(filelib:is_regular(filename:join(Root, "schema.DAT")))
+    after
+        ok = ekka_ct:stop_slave(N)
+    end.
+
+app_marker(N, File) ->
+    ok = erpc:call(N, ekka, callback, [schema_cleanup, fun ?MODULE:cleanup/2]),
+    Marker = filename:join([filename:dirname(File), "app_data", "marker"]),
+    ok = filelib:ensure_dir(Marker),
+    ok = file:write_file(Marker, <<"keep">>),
+    Marker.
+
+t_delete_schema_cleanup(_) ->
+    with_stopped_mnesia(fun(N, File) ->
+        Marker = app_marker(N, File),
+        ?assertEqual(ok, erpc:call(N, ekka_mnesia, delete_schema, [])),
+        ?assertNot(filelib:is_dir(filename:dirname(Marker))),
+        ?assertEqual(fresh, erpc:call(N, ekka_member_snapshot, inspect, []))
+    end).
+
 t_delete_schema_residue(_) ->
     with_stopped_mnesia(fun(N, File) ->
+        Marker = app_marker(N, File),
         ok = erpc:call(N, meck, new, [mnesia_schema, [unstick, passthrough, no_link]]),
         ok = erpc:call(N, meck, expect, [mnesia_schema, delete_schema2, fun() -> ok end]),
         ?assertMatch({error, {incomplete_delete, _, _}}, erpc:call(N, ekka_mnesia, delete_schema, [])),
         ?assert(filelib:is_regular(File)),
+        ?assertEqual({ok, <<"keep">>}, file:read_file(Marker)),
+        ok = file:delete(Marker),
+        ok = file:del_dir(filename:dirname(Marker)),
         ok = erpc:call(N, meck, unload, [mnesia_schema]),
         Extra = filename:join(filename:dirname(File), "unexpected"),
         ok = file:write_file(Extra, <<"data">>),

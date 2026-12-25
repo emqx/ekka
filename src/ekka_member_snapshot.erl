@@ -1,7 +1,7 @@
 -module(ekka_member_snapshot).
 
--export([read/0, inspect/0, prepare/1, observe/2, compare/2, after_delete/0, load/0, cached/0]).
--export([begin_join/2, complete_join/2]).
+-export([read/0, inspect/0, prepare/1, observe/2, compare/2, load/0, cached/0]).
+-export([begin_join/2, complete_join/2, before_delete/0, prepare_cleanup/0, after_delete/0, after_delete/1]).
 
 -define(SNAPSHOT, "ekka_member_snapshot").
 -define(TEMP, "ekka_member_snapshot.tmp").
@@ -96,14 +96,61 @@ classify(Result, Files) ->
         false -> {error, {orphan_snapshot, path(?SNAPSHOT)}}
     end.
 
-%% Mnesia ignores unknown suffixes and does not check every unlink result.
+%% Preflight runs before shutdown. Under the schema lock, the application
+%% rechecks its data and declares the directory it can remove after deletion.
+before_delete() ->
+    case ekka:callback(schema_cleanup) of
+        undefined -> ok;
+        {ok, Cleanup} -> run_cleanup(Cleanup, preflight)
+    end.
+
+prepare_cleanup() ->
+    case ekka:callback(schema_cleanup) of
+        undefined -> {ok, none};
+        {ok, Cleanup} -> run_cleanup(Cleanup, before_delete)
+    end.
+
+run_cleanup(Cleanup, Phase) ->
+    try Cleanup(Phase, ekka_mnesia:data_dir()) of
+        ok when Phase =/= before_delete -> ok;
+        {ok, Name} when Phase =:= before_delete, is_list(Name), Name =/= [] ->
+            {ok, {Name, Cleanup}};
+        {error, _} = Error -> Error;
+        Other -> {error, {invalid_cleanup_result, Phase, Other}}
+    catch
+        Class:Reason -> {error, {schema_cleanup_failed, Phase, Class, Reason}}
+    end.
+
 after_delete() ->
+    after_delete(none).
+
+after_delete(Cleanup) ->
     locked(fun() ->
         case files() of
-            {ok, Remaining} -> after_delete(Remaining, read());
+            {ok, Remaining} -> finish_delete(Remaining, read(), Cleanup);
             Error -> Error
         end
     end).
+
+%% OTP may return ok even if a schema file could not be removed. Keep the
+%% application's evidence until only its declared directory remains.
+finish_delete([Name], Snapshot, {Name, Cleanup}) ->
+    cleanup_directory(Cleanup, Snapshot);
+finish_delete(Files, {ok, #{joining := false}} = Snapshot, {Name, Cleanup})
+  when Files =:= [?TEMP, Name]; Files =:= [Name, ?TEMP] ->
+    cleanup_directory(Cleanup, Snapshot);
+finish_delete(Remaining, Snapshot, _) ->
+    after_delete(Remaining, Snapshot).
+
+cleanup_directory(Cleanup, Snapshot) ->
+    case run_cleanup(Cleanup, after_delete) of
+        ok ->
+            case files() of
+                {ok, Remaining} -> after_delete(Remaining, Snapshot);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
 
 after_delete([], {ok, #{joining := true}}) -> ok;
 after_delete([], {ok, _}) -> delete();
@@ -117,7 +164,7 @@ after_delete([?TEMP], {ok, #{joining := false}}) ->
         {error, Reason} -> {error, {delete_snapshot, Temp, Reason}}
     end;
 after_delete(Remaining, _) ->
-    {error, {incomplete_delete, ekka_mnesia:data_dir(), Remaining}}.
+    {error, {incomplete_delete, ekka_mnesia:data_dir(), lists:sort(Remaining)}}.
 
 delete() ->
     Path = path(?SNAPSHOT),
