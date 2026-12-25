@@ -57,6 +57,8 @@
 
 %% Dir, schema and tables
 -export([ data_dir/0
+        , initial_schema/0
+        , schema_nodes/0
         , copy_schema/1
         , delete_schema/0
         , del_schema_copy/1
@@ -233,10 +235,7 @@ delete_locked_schema() ->
     receive
         {locked, Holder} ->
             try
-                case mnesia_schema:delete_schema2() of
-                    ok -> ekka_member_snapshot:after_delete();
-                    Error -> Error
-                end
+                delete_stopped_schema()
             after
                 Holder ! release,
                 receive
@@ -246,6 +245,22 @@ delete_locked_schema() ->
             end;
         {'DOWN', Ref, process, Holder, Reason} ->
             {error, {schema_lock_unavailable, Reason}}
+    end.
+
+delete_stopped_schema() ->
+    case ekka_member_snapshot:prepare_cleanup() of
+        {ok, Cleanup} ->
+            case mnesia_schema:delete_schema2() of
+                ok -> ekka_member_snapshot:after_delete(Cleanup);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+prepare_delete(Action) ->
+    case ekka_member_snapshot:before_delete() of
+        ok -> Action();
+        Error -> Error
     end.
 
 hold_schema_lock(Owner) ->
@@ -352,7 +367,7 @@ admit_join(Node, Mode, Prepare, Joined) ->
         {ok, Id, Previous} ->
             case ekka_member_state:join_source(Id) of
                 {ok, Source} ->
-                    case Prepare() of
+                    case prepare_delete(Prepare) of
                         ok ->
                             try do_join(Node, Source, Id, Previous, Joined)
                             catch throw:{error, _} = Error -> Error
@@ -592,7 +607,7 @@ leave_cluster() ->
 leave_cluster(Node) when Node =/= node() ->
     case is_running_db_node(Node) of
         true ->
-            ensure_ok(ensure_stopped()),
+            ensure_ok(prepare_delete(fun ensure_stopped/0)),
             ensure_ok(rpc:call(Node, ?MODULE, del_schema_copy, [node()])),
             ensure_ok(delete_schema());
             %%ensure_ok(start()); %% restart?
@@ -644,6 +659,22 @@ connect(Node) ->
         {ok, []}     -> {error, {failed_to_connect_node, Node}};
         Error        -> Error
     end.
+
+%% Read the local schema directly, including during Mnesia startup.
+-spec schema_nodes() -> [node()].
+schema_nodes() ->
+    lists:append([mnesia:table_info(schema, K) || K <- [disc_copies, ram_copies, external_copies]]).
+
+%% OTP 24 changes the schema version on copy changes, including legacy Autoclean.
+-spec initial_schema() -> boolean().
+initial_schema() ->
+    Self = node(),
+    try
+        [Self] = schema_nodes(),
+        [Self] = mnesia:table_info(schema, disc_copies),
+        {_, Self} = mnesia:table_info(schema, cookie),
+        mnesia:table_info(schema, version) =:= {{2, 0}, []}
+    catch _:_ -> false end.
 
 %% @doc Running nodes.
 -spec(running_nodes() -> list(node())).

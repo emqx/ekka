@@ -129,6 +129,25 @@ t_atomic_write(_) ->
     ok = file:make_dir(path()),
     ?assertMatch({error, {read_snapshot, _, _}}, ?S:inspect()).
 
+t_cleanup_residue(_) ->
+    ok = ?S:prepare(?CLUSTER),
+    Snapshot = ?S:read(),
+    Dir = filename:join(ekka_mnesia:data_dir(), "app_data"),
+    ok = file:make_dir(Dir),
+    ?assertMatch({error, {incomplete_delete, _, ["app_data"]}}, ?S:after_delete()),
+    ?assertEqual({error, denied}, ?S:after_delete({"app_data", fun ?MODULE:reject/2})),
+    ?assertMatch({error, {incomplete_delete, _, ["app_data"]}},
+                 ?S:after_delete({"app_data", fun ?MODULE:noop/2})),
+    ?assertEqual(Snapshot, ?S:read()),
+    ok = file:write_file(path() ++ ".tmp", <<"partial">>),
+    ok = ?S:after_delete({"app_data", fun ?MODULE:remove_dir/2}),
+    ?assertNot(filelib:is_dir(Dir)),
+    ?assertEqual(fresh, ?S:inspect()).
+
+reject(after_delete, _) -> {error, denied}.
+noop(after_delete, _) -> ok.
+remove_dir(after_delete, Root) -> file:del_dir(filename:join(Root, "app_data")).
+
 t_joining(_) ->
     ok = ?S:prepare(?CLUSTER),
     Target = {{3, 4, 1}, node()},
@@ -139,7 +158,10 @@ t_joining(_) ->
     ?assertMatch({error, {incomplete_delete, _, [_]}}, ?S:after_delete()),
     ?assertMatch({ok, #{joining := true}}, ?S:read()),
     ok = file:delete(Temp),
-    ok = ?S:after_delete(),
+    Dir = filename:join(ekka_mnesia:data_dir(), "app_data"),
+    ok = file:make_dir(Dir),
+    ok = ?S:after_delete({"app_data", fun ?MODULE:remove_dir/2}),
+    ?assertNot(filelib:is_dir(Dir)),
     ?assertMatch({error, {incomplete_join, _}}, ?S:inspect()),
     ?assertMatch({ok, #{joining := true, local_generation := undefined}}, ?S:read()),
     ?assertEqual({error, incomplete_join}, ?S:observe(Target, #{node() => {active, 3}})),

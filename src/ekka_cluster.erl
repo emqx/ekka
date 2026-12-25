@@ -232,7 +232,15 @@ maybe_reboot(Error) -> Error.
 
 %% @doc Prepare to join or leave the cluster.
 -spec(prepare(join | leave | heal) -> ok | {error, term()}).
+prepare(leave) ->
+    case ekka_member_snapshot:before_delete() of
+        ok -> prepare_apps(leave);
+        Error -> Error
+    end;
 prepare(Action) ->
+    prepare_apps(Action).
+
+prepare_apps(Action) ->
     ekka_membership:announce(Action),
     case ekka:callback(prepare) of
         {ok, Prepare} -> Prepare(Action);
