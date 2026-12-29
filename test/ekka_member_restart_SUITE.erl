@@ -27,7 +27,23 @@ t_heal_after_mutual_removal(Config) ->
     After = erpc:call(B, erlang, whereis, [mnesia_monitor]),
     ?assert(is_pid(After) andalso After =/= Before),
     ?assertEqual([], info(B, extra_db_nodes)),
-    assert_separate(A, B, C).
+    assert_clusters([[A], [B, C]]).
+
+t_manual_join_after_leave(Config) ->
+    [A, B, C] = mutual_removal(Config),
+    Id = ?HELPER:cookie(A),
+    ?assertEqual({error, unclean_join_source}, erpc:call(B, ekka, join, [A])),
+    assert_clusters([[A], [B, C]]),
+    ok = erpc:call(C, ekka, leave, []),
+    ?HELPER:await_enabled(C),
+    ?HELPER:await_inventory(B, Id, #{A => {removed, 2}, B => {active, 1}, C => {removed, 2}}, []),
+    ?assertEqual({error, {explicit_join_required, B}}, erpc:call(B, ekka_cluster, join, [A, auto])),
+    assert_clusters([[A], [B], [C]]),
+    ok = erpc:call(B, ekka, join, [A]),
+    ?assertEqual({error, {explicit_join_required, C}}, erpc:call(C, ekka_cluster, join, [A, auto])),
+    assert_clusters([[A, B], [C]]),
+    ok = erpc:call(C, ekka, join, [A]),
+    assert_clusters([[A, B, C]]).
 
 t_configured_extra_blocks_cold_start(Config) ->
     [A, B, C] = mutual_removal(Config),
@@ -43,7 +59,7 @@ t_configured_extra_blocks_cold_start(Config) ->
     ?assertEqual(no, info(B, is_running)),
     ok = erpc:call(B, application, unset_env, [mnesia, extra_db_nodes, [{persistent, true}]]),
     ?assertEqual({response, ok}, erpc:wait_response(Request, 10000)),
-    assert_separate(A, B, C).
+    assert_clusters([[A], [B, C]]).
 
 mutual_removal(Config) ->
     [A, B, C] = Nodes = proplists:get_value(nodes, Config),
@@ -66,12 +82,12 @@ mutual_removal(Config) ->
     end),
     [true = erpc:call(A, erlang, set_cookie, [N, erlang:get_cookie()]) || N <- [B, C]],
     pong = erpc:call(B, net_adm, ping, [A]),
-    assert_separate(A, B, C),
+    assert_clusters([[A], [B, C]]),
     Nodes.
 
-assert_separate(A, B, C) ->
+assert_clusters(Clusters) ->
     [?assertEqual(Expected, lists:sort(info(N, Key)))
-     || {N, Expected} <- [{A, [A]}, {B, [B, C]}, {C, [B, C]}],
+     || Expected <- Clusters, N <- Expected,
         Key <- [db_nodes, running_db_nodes]],
     ok.
 

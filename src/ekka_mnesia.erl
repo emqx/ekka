@@ -370,7 +370,7 @@ lock_server(Node) -> rpc:call(Node, erlang, whereis, [global_name_server], 5000)
 admit_join(Node, Mode, Prepare, Joined) ->
     case join_target(Node, Mode) of
         {ok, Id, Previous} ->
-            case ekka_member_state:join_source(Id) of
+            case ekka_member_admission:join_source(Node, Mode, Id, Previous) of
                 {ok, Source} ->
                     case prepare_delete(Prepare) of
                         ok ->

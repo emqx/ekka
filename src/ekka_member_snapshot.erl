@@ -192,7 +192,7 @@ begin_join({standalone, Id, Source}, Target) ->
     update(fun
         (Current) when Current =:= Source -> new(Target, undefined, true, #{});
         ({ok, #{cluster_id := C, local_generation := 1, joining := false, members := Saved}})
-          when C =:= Id, (Saved =:= #{} orelse Saved =:= #{node() => {active, 1}}) ->
+          when C =:= Id, C =/= Target, (Saved =:= #{} orelse Saved =:= #{node() => {active, 1}}) ->
             new(Target, undefined, true, #{});
         (_) -> {error, join_source_changed}
     end).

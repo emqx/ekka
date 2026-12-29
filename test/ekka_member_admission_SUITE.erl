@@ -427,15 +427,60 @@ t_mutual_restart_and_join(Config) ->
         ok = erpc:call(N, ekka, start, [])
      end || N <- [A,C]],
     [begin
-        ?assertEqual({error, unclean_join_source}, erpc:call(N, ekka, join, [Peer])),
         ?assertEqual({error, {explicit_join_required, N}},
-                     erpc:call(Peer, ?STATE, join_target, [N, auto])),
+                     erpc:call(N, ekka_cluster, join, [Peer, auto])),
         ?assertEqual(ok, erpc:call(N, ?GATE, status, [])),
         ?assertEqual([N], erpc:call(N, mnesia, system_info, [db_nodes])),
         ?assertEqual([N], erpc:call(N, mnesia, system_info, [running_db_nodes])),
         [?assertEqual([N], erpc:call(N, mnesia, table_info, [Tab, all_nodes]))
          || Tab <- erpc:call(N, mnesia, system_info, [tables])]
-     end || {N, Peer} <- [{A,C}, {C,A}]].
+     end || {N, Peer} <- [{A,C}, {C,A}]],
+    Id = ?HELPER:cookie(A),
+    Old = erpc:call(C, ?GATE, identity, [A]),
+    ?assertEqual({Id, 1, {removed, 2}}, Old),
+    ok = erpc:call(C, ekka, join, [A]),
+    ?assertEqual({required, 3}, erpc:call(C, ?STATE, cleanup, [C])),
+    Members = #{A => {active, 1}, C => {active, 3}},
+    [?HELPER:await_inventory(N, Id, Members, [C]) || N <- [A,C]],
+    ?assertMatch(#{local_generation := 3, joining := false, members := Members}, saved(dir(C))),
+    ?assertEqual(expired, erpc:call(A, ?GATE, check_notice, [C, 1, Old])),
+    ?assertEqual(ok, erpc:call(A, ?GATE, status, [])).
+
+t_join_requires_matching_removals(Config) ->
+    [A, C] = proplists:get_value(nodes, Config),
+    Id = ?HELPER:cookie(A),
+    Path = file(dir(A)),
+    {ok, Original} = file:read_file(Path),
+    t_mutual_start(Config),
+    [?HELPER:hold_expiry(N) || N <- [A,C]],
+    %% A can report removing C even when its own grant is no longer valid.
+    ok = erpc:call(A, ?SNAP, observe, [Id, #{A => {active, 3}}]),
+    ?assertEqual({ok, Id, {removed, 2}}, erpc:call(A, ?STATE, join_target, [C, manual])),
+    ?assertEqual(unknown, erpc:call(A, ?GATE, identity, [C])),
+    reject_join(C, A),
+    reject_join(A, C),
+    %% A restored from before C joined has the same cluster ID but no reverse removal.
+    ok = erpc:call(A, mnesia, dirty_delete, [?STATE, C]),
+    ok = file:write_file(Path, Original),
+    {ok, _} = erpc:call(A, ?SNAP, load, []),
+    ?assertEqual({Id, 1, undefined}, erpc:call(A, ?GATE, identity, [C])),
+    reject_join(A, C),
+    reject_join(C, A),
+    %% A later removed a replacement for C. The old C cannot authorize either join.
+    Row = {?STATE, C, removed, 4, {make_ref(), removed}, #{}},
+    ok = erpc:call(A, mnesia, dirty_write, [Row]),
+    ok = erpc:call(A, ?SNAP, observe, [Id, #{C => {removed, 4}}]),
+    reject_join(A, C),
+    reject_join(C, A).
+
+reject_join(N, Peer) ->
+    Dir = dir(N),
+    Before = saved(Dir),
+    Monitor = erpc:call(N, erlang, whereis, [mnesia_monitor]),
+    ?assert(is_pid(Monitor)),
+    ?assertEqual({error, unclean_join_source}, erpc:call(N, ekka, join, [Peer])),
+    ?assertEqual(Monitor, erpc:call(N, erlang, whereis, [mnesia_monitor])),
+    ?assertEqual(Before, saved(Dir)).
 
 t_stale_sender(Config) ->
     [A, C] = proplists:get_value(nodes, Config),

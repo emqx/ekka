@@ -2,6 +2,7 @@
 
 -export([precheck/0, precheck/1, postcheck/0, status/0, await_evidence/0, evidence/2, observe/3, current/1]).
 -export([identity/1, check_peer/2, check_notice/3]).
+-export([join_source/4]).
 
 -define(REJECTED, {?MODULE, rejected}).
 -define(PEER_TIMEOUT, 2000).
@@ -113,6 +114,30 @@ identity(Peer) ->
             end;
         legacy -> legacy;
         _ -> unknown
+    end.
+
+join_source(Peer, Mode, Id, Previous) ->
+    case {ekka_member_state:join_source(Id), Mode, Previous} of
+        {{error, unclean_join_source}, manual, {removed, _}} ->
+            mutual_join_source(Peer, Id, Previous);
+        {Result, _, _} -> Result
+    end.
+
+%% Only an explicit join may discard the last member's schema after a split.
+mutual_join_source(Peer, Id, Previous) ->
+    Self = node(),
+    try
+        [Self] = mnesia:system_info(db_nodes),
+        [Self] = mnesia:system_info(running_db_nodes),
+        {ok, #{cluster_id := Id, members := Members}} = ekka_member_state:inventory(),
+        {ok, #{cluster_id := Id, joining := false, local_generation := Grant,
+               members := Members}} = Source = ekka_member_snapshot:cached(),
+        #{Self := {active, Grant}, Peer := {removed, _} = Decision} = Members,
+        {Id, _, Previous} = Remote = erpc:call(Peer, ?MODULE, identity, [Self], ?PEER_TIMEOUT),
+        mutual = classify({Id, Grant, Decision}, Remote),
+        {ok, {standalone, Id, Source}}
+    catch
+        _:_ -> {error, unclean_join_source}
     end.
 
 check_peer(Peer, Summary) ->

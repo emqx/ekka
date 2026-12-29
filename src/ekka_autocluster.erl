@@ -187,8 +187,8 @@ discover_and_join(Mod, Options) ->
             log_error("Register", Registered),
             case {DeadNodes, Registered, Res} of
                 {_, _, {error, {explicit_join_required, Name}}} ->
-                    ?LOG(warning, "Automatic join refused for removed member ~p. Verify the old "
-                         "instance is stopped and explicitly join from a clean directory.", [Name]),
+                    ?LOG(warning, "Automatic join refused for removed member ~p. Back up local data "
+                         "before joining explicitly. Stop the old instance before replacing it.", [Name]),
                     ignore;
                 {[_ | _], _, _} ->
                     ?LOG(warning, "discovered nodes outside cluster: ~p", [DeadNodes]),
