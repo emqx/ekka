@@ -38,6 +38,30 @@ end_per_suite(_Config) ->
 t_enabled(_Config) ->
     {true, 2000} = ekka_autoheal:enabled().
 
+t_recovery_plan(_) ->
+    Plan = fun ekka_autoheal:recovery_plan/2,
+    ?assertEqual({}, Plan([a, b], [[b, a], [a, b]])),
+    ?assertEqual({[a], [b]}, Plan([b, a], [[b], [a]])),
+    ?assertEqual({[b, c], [a]}, Plan([a, b, c], [[a], [b, c], [c, b]])),
+    [A, B, C] = [<<"a@host">>, <<"b@host">>, <<"c@host">>],
+    ?assertEqual({[A, B], [C]}, Plan([A, B, C], [[A, B], [B, A], [C]])),
+    ?assertEqual({[a, d], [b, c, e]},
+                 Plan([c, d, a, e, b], [[b, c], [d, a], [d, a], [e], [c, b]])),
+    ?assertEqual({[], [a, b, c, d]},
+                 Plan([a, b, c, d], [[a, d], [b, c], [b, c, d], [a, c, d]])).
+
+t_invalid_recovery_plan(_) ->
+    Plan = fun ekka_autoheal:recovery_plan/2,
+    ?assertEqual({}, Plan([], [])),
+    ?assertEqual({}, Plan([a, a], [[a], [a]])),
+    ?assertEqual({}, Plan([a, b], [[a]])),
+    ?assertEqual({}, Plan([a, b], [[a], [a]])),
+    ?assertEqual({}, Plan([a, b], [[a, a], [b]])),
+    ?assertEqual({}, Plan([a, b], [[a], [b, c]])),
+    ?assertEqual({}, Plan([a, <<"b">>], [[a], [<<"b">>]])),
+    ?assertEqual({}, Plan([a, b], [[a], [b | invalid]])),
+    ?assertEqual({}, Plan([a, b], [[a], unknown])).
+
 t_status(_) ->
     ?assertEqual({on, idle}, ekka_node_monitor:autoheal_status()),
     Heal = ekka_autoheal:init(),

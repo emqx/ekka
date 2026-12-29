@@ -22,6 +22,7 @@
         , enabled/0
         , proc/1
         , status/2
+        , recovery_plan/2
         , handle_msg/2
         , start_heal_cluster/3
         , start_continue_heal/5
@@ -314,14 +315,38 @@ start_continue_heal(Targets, Excluded, Delay, Attempts,
         {true, _} -> {error, busy}
     end.
 
-find_split_view(Nodes, Views) ->
+%% Running views follow the order of Nodes. Asymmetric views may leave no
+%% coordinator candidates, in which case the targets include every member.
+-spec recovery_plan([N], [[N]]) -> {[N], [N]} | {} when N :: node() | binary().
+recovery_plan(Nodes, RunningViews) when length(Nodes) =:= length(RunningViews) ->
+    Valid = fun
+        ({Node, Running}) when length(Running) > 0 ->
+            lists:member(Node, Running) andalso Running -- Nodes =:= [];
+        (_) ->
+            false
+    end,
+    case (is_node_list(Nodes) orelse lists:all(fun is_binary/1, Nodes)) andalso
+         length(lists:usort(Nodes)) =:= length(Nodes) andalso
+         lists:all(Valid, lists:zip(Nodes, RunningViews)) of
+        true ->
+            Views = [{lists:sort(Running), Nodes -- Running} || Running <- RunningViews],
+            case plan_from_views(Nodes, Views) of
+                {Keep, Restart, _SplitView} -> {Keep, Restart};
+                {} -> {}
+            end;
+        false -> {}
+    end;
+recovery_plan(_, _) ->
+    {}.
+
+plan_from_views(Nodes, Views) ->
     ClusterView = lists:zipwith(
         fun(N, {Running, Stopped}) -> {N, Running, Stopped} end,
         Nodes,
         Views
     ),
     MajorityView = lists:sort(fun compare_node_views/2, ClusterView),
-    find_split_view(MajorityView).
+    find_heal_plan(find_split_view(MajorityView)).
 
 compare_node_views({_N1, Running1, _}, {_N2, Running2, _}) ->
     Len1 = length(Running1),
@@ -350,24 +375,24 @@ find_split_view([{Node, Running, Partitioned} | Views]) ->
 find_split_view([]) ->
     [].
 
-find_heal_plan([{_Node, R0, P0} | Rest]) ->
+find_heal_plan([{_Node, R0, P0} | Rest] = SplitView) ->
     %% If we have more than one parition in split view, we need to reboot _all_ of the nodes
     %% in each view's partition (i.e. ⋃(Partitions)) for better safety. But then we need to
     %% find candidates to do it, as ⋃(Running) ∖ ⋃(Partitions).
     {_Nodes, Rs, Ps} = lists:unzip3(Rest),
     URunning = ordsets:union(lists:map(fun ordsets:from_list/1, [R0 | Rs])),
     UPartitions = ordsets:union(lists:map(fun ordsets:from_list/1, [P0 | Ps])),
-    {ordsets:subtract(URunning, UPartitions), UPartitions};
+    {ordsets:subtract(URunning, UPartitions), UPartitions, SplitView};
 find_heal_plan([]) ->
     {}.
 
 plan_split_view(Autoheal = #autoheal{delay = Delay}) ->
     case ekka_membership:all_alive() of
         true ->
-            case read_split_view() of
-                {ok, SplitView} ->
+            case read_plan() of
+                {ok, Plan} ->
                     Recheck = erlang:erase(?RECHECK_REPORTS_KEY),
-                    plan_after_recheck(SplitView, take_pending(), Delay,
+                    plan_after_recheck(Plan, take_pending(), Delay,
                                        cancel_planner(Autoheal), Recheck);
                 {error, Reason} ->
                     log_planner_wait({view_unavailable, Reason}),
@@ -378,10 +403,10 @@ plan_split_view(Autoheal = #autoheal{delay = Delay}) ->
             schedule_planner(Delay, Autoheal)
     end.
 
-plan_after_view(SplitView, Reports, Delay, Autoheal) ->
+plan_after_view(Plan, Reports, Delay, Autoheal) ->
     case planner_leader() of
         Leader when Leader =:= node() ->
-            plan_heal(SplitView, Reports, Delay, Autoheal);
+            plan_heal(Plan, Reports, Delay, Autoheal);
         undefined ->
             log_dispatch_wait(leader_unknown, Reports),
             retain_reports(Reports),
@@ -393,9 +418,9 @@ plan_after_view(SplitView, Reports, Delay, Autoheal) ->
 %% A complete membership view hides the route divergence that the retained reports are
 %% about, so those reporters are restarted serially. The normal planner still wins when
 %% the view shows a split: the reports were only needed to get here.
-plan_heal(SplitView, PendingReports, Delay, Autoheal) ->
-    case find_heal_plan(SplitView) of
-        {Candidates = [_ | _], Minority} ->
+plan_heal(Plan, PendingReports, Delay, Autoheal) ->
+    case Plan of
+        {Candidates = [_ | _], Minority, SplitView} ->
             case pick_coordinator(Candidates) of
                 undefined ->
                     log_dispatch_wait(no_coordinator, Minority),
@@ -405,7 +430,7 @@ plan_heal(SplitView, PendingReports, Delay, Autoheal) ->
                     dispatch_heal([First | Candidates -- [First]], Minority, SplitView,
                                   PendingReports, Delay, Autoheal)
             end;
-        {[], Cluster} ->
+        {[], Cluster, SplitView} ->
             %% It's very unlikely but possible to have empty list of candidates.
             start_heal_or_retry(Cluster, SplitView, PendingReports, Delay, Autoheal);
         {} ->
@@ -513,18 +538,18 @@ recheck_after_peer_heal(B, Autoheal) ->
             schedule_planner(0, Autoheal1)
     end.
 
-plan_after_recheck(SplitView, Pending, Delay, Autoheal, undefined) ->
-    plan_after_view(SplitView, Pending, Delay, Autoheal);
-plan_after_recheck([], Pending, Delay, Autoheal, {Reports, _}) ->
+plan_after_recheck(Plan, Pending, Delay, Autoheal, undefined) ->
+    plan_after_view(Plan, Pending, Delay, Autoheal);
+plan_after_recheck({}, Pending, Delay, Autoheal, {Reports, _}) ->
     ?LOG(warning, "Membership view is complete after peer recovery; partition reports from ~p "
          "only triggered a recheck. Verify cross-node MQTT delivery in both directions.", [Reports]),
-    plan_after_view([], Pending, Delay, Autoheal);
-plan_after_recheck(SplitView, Pending, Delay, Autoheal, {Reports, _} = Recheck) ->
+    plan_after_view({}, Pending, Delay, Autoheal);
+plan_after_recheck({_, _, SplitView} = Plan, Pending, Delay, Autoheal, {Reports, _} = Recheck) ->
     case planner_leader() of
         Leader when Leader =:= node() ->
             ?LOG(warning, "Autoheal on ~p is planning a heal after peer recovery. "
                  "Partition reports from ~0p, split view: ~0p", [Leader, Reports, SplitView]),
-            plan_heal(SplitView, Pending, Delay, Autoheal);
+            plan_heal(Plan, Pending, Delay, Autoheal);
         undefined ->
             put(?RECHECK_REPORTS_KEY, Recheck),
             case log_wait(?RECHECK_REPORTS_KEY, Reports) of
@@ -1027,18 +1052,15 @@ retry_heal({Failed, _Excluded, _RecoveryTarget}, _Delay, 0) ->
     {error, Failed};
 retry_heal(State = {Failed, Excluded, RecoveryTarget}, Delay, Attempts) ->
     timer:sleep(Delay),
-    case read_split_view() of
-        {ok, SplitView} ->
-            case find_heal_plan(SplitView) of
-                {Candidates, Minority} ->
-                    dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget);
-                {} ->
-                    case lists:member(?REPORTED_HEAL, Excluded) of
-                        true ->
-                            heal_nodes([Node || {Node, _} <- Failed], Excluded, Delay, Attempts);
-                        false ->
-                            no_targets
-                    end
+    case read_plan() of
+        {ok, {Candidates, Minority, _SplitView}} ->
+            dispatch_retry(Candidates, Minority, Excluded, Delay, Attempts, RecoveryTarget);
+        {ok, {}} ->
+            case lists:member(?REPORTED_HEAL, Excluded) of
+                true ->
+                    heal_nodes([Node || {Node, _} <- Failed], Excluded, Delay, Attempts);
+                false ->
+                    no_targets
             end;
         {error, Reason} ->
             ?LOG(warning, "Could not re-read the cluster view to retry autoheal: ~p", [Reason]),
@@ -1090,12 +1112,12 @@ send_to_monitor(Message) ->
 retryable({error, {guard_refused, Reason}}) -> ekka_mnesia:transient_refusal(Reason);
 retryable(_) -> false.
 
-read_split_view() ->
+read_plan() ->
     Nodes = lists:sort(ekka_mnesia:cluster_nodes(all)),
     case rpc:multicall(Nodes, ekka_mnesia, cluster_view, [], 30000) of
         {Views, []} when length(Views) =:= length(Nodes) ->
             case [N || {N, View} <- lists:zip(Nodes, Views), not valid_view(N, View, Nodes)] of
-                [] -> {ok, find_split_view(Nodes, Views)};
+                [] -> {ok, plan_from_views(Nodes, Views)};
                 Invalid -> {error, {invalid_cluster_views, Invalid}}
             end;
         {_Views, BadNodes} ->
