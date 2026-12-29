@@ -1,7 +1,7 @@
 -module(ekka_member_admission).
 
 -export([precheck/0, precheck/1, postcheck/0, status/0, await_evidence/0, evidence/2, observe/3, current/1]).
--export([identity/1, check_peer/2]).
+-export([identity/1, check_peer/2, check_notice/3]).
 
 -define(REJECTED, {?MODULE, rejected}).
 -define(PEER_TIMEOUT, 2000).
@@ -30,22 +30,53 @@ inspect({ok, #{cluster_id := Id, local_generation := Grant, members := Saved}}) 
     Local = maps:get(node(), Saved, undefined),
     case expired(Grant, Local) of
         true -> reject({expired, Id, Grant, Local});
-        false -> probe(Id, Grant, Local)
+        false -> probe(Id, Grant, Saved)
     end.
 
-probe(Id, Grant, Local) ->
-    Schema = try mnesia:system_info(db_nodes) catch exit:_ -> [] end,
+probe(Id, Grant, Saved) ->
+    %% Runtime join targets disappear when Mnesia restarts.
+    Schema = try mnesia:system_info(db_nodes) ++ application:get_env(mnesia, extra_db_nodes, [])
+             catch exit:_ -> [] end,
     Seeds = case ekka:env(cluster_discovery) of
         {ok, {static, Options}} -> proplists:get_value(seeds, Options, []);
         _ -> []
     end,
     Peers = lists:usort([N || N <- Schema ++ Seeds, is_atom(N), N =/= node()]),
-    Replies = erpc:multicall(Peers, ?MODULE, evidence, [Id, node()], ?PEER_TIMEOUT),
-    Decisions = [D || {ok, {ok, D}} <- Replies],
-    case latest([Local | Decisions]) of
+    Replies = erpc:multicall(Peers, ?MODULE, identity, [node()], ?PEER_TIMEOUT),
+    Results = [{Peer, probe_peer({Id, Grant, maps:get(Peer, Saved, undefined)}, Summary)}
+               || {Peer, {ok, Summary}} <- lists:zip(Peers, Replies)],
+    Decisions = [D || {_, {trusted, D}} <- Results],
+    Blocked = [N || {N, {excluded, _, _}} <- Results, lists:member(N, Schema)],
+    case latest([maps:get(node(), Saved, undefined) | Decisions]) of
         conflict -> {wait, {conflicting_member_decisions, Id, node(), Decisions}};
-        D -> check_grant(Id, Grant, D)
+        D ->
+            case check_grant(Id, Grant, D) of
+                ok ->
+                    %% A startup snapshot cannot revoke peers before its own grant is checked.
+                    lists:foreach(fun notify_excluded/1, Results),
+                    case Blocked of
+                        [] -> ok;
+                        _ -> {wait, {excluded_schema_members, Blocked}}
+                    end;
+                Result -> Result
+            end
     end.
+
+probe_peer({Id, _, _} = Local, {Id, G, D} = Remote) when is_integer(G), G > 0 ->
+    case classify(Local, Remote) of
+        mutual -> {excluded, Local, Remote};
+        stale -> {excluded, Local, Remote};
+        unknown -> unknown;
+        _ -> {trusted, D}
+    end;
+probe_peer(_, _) -> unknown.
+
+notify_excluded({Peer, {excluded, Local, {_, G, _} = Remote}}) ->
+    case classify(Local, Remote) of
+        mutual -> warn_mutual(Peer, Local, Remote);
+        stale -> notify(Peer, G, Local)
+    end;
+notify_excluded(_) -> ok.
 
 %% Read only local, enabled evidence. Never ask a remote replica on behalf of a probe.
 evidence(Id, Node) ->
@@ -84,28 +115,71 @@ identity(Peer) ->
         _ -> unknown
     end.
 
-check_peer(Peer, {Id, PeerGrant, Remote}) when is_integer(PeerGrant), PeerGrant > 0 ->
+check_peer(Peer, Summary) ->
+    check_peer(Peer, Summary, request).
+
+check_notice(Peer, TargetGrant, Summary) when is_integer(TargetGrant), TargetGrant > 0 ->
+    check_peer(Peer, Summary, {notice, TargetGrant});
+check_notice(_, _, _) -> unknown.
+
+check_peer(Peer, {Id, PeerGrant, D} = Remote, Source)
+  when is_atom(Peer), Peer =/= node(), is_integer(PeerGrant), PeerGrant > 0 ->
     case identity(Peer) of
-        {Id, Grant, Local} ->
-            %% Mutual removal is possible. Return evidence before acting on our own expiry.
-            Stale = expired(PeerGrant, Local),
-            case Stale of
-                true ->
-                    Msg = {member_expired, Id, PeerGrant, Local},
-                    erlang:send({ekka_node_monitor, Peer}, {'$gen_cast', Msg}, [noconnect]);
-                false -> ok
-            end,
-            case observe(Id, Grant, Remote) of
-                {error, _} -> expired;
-                ok when Stale -> expired;
-                ok when Local =:= {active, PeerGrant}, Remote =:= {active, Grant} -> valid;
-                ok -> unknown
+        {Id, Grant, _} = Local when Source =:= request; Source =:= {notice, Grant} ->
+            case classify(Local, Remote) of
+                mutual ->
+                    warn_mutual(Peer, Local, Remote),
+                    mutual;
+                stale ->
+                    Source =:= request andalso notify(Peer, PeerGrant, Local),
+                    expired;
+                expired ->
+                    _ = observe(Id, Grant, D),
+                    expired;
+                Result -> Result
             end;
+        {Id, _, _} -> unknown;
         {_, _, _} -> foreign;
         _ -> unknown
     end;
-check_peer(_, legacy) -> legacy;
-check_peer(_, _) -> unknown.
+check_peer(_, legacy, _) -> legacy;
+check_peer(_, _, _) -> unknown.
+
+%% Removal advances the grant by one. A later removal also proves a replacement.
+classify({_, _, {active, G}}, {_, PeerGrant, _}) when G > PeerGrant -> stale;
+classify({_, _, {removed, G}}, {_, PeerGrant, _}) when G > PeerGrant + 1 -> stale;
+classify({_, Grant, _}, {_, _, {active, G}}) when is_integer(G), G > Grant -> expired;
+classify({_, _, conflict}, _) -> unknown;
+classify({_, Grant, _}, {_, _, {removed, G}}) when is_integer(G), G > Grant + 1 -> expired;
+classify({_, Grant, {removed, L}}, {_, PeerGrant, {removed, R}})
+  when L =:= PeerGrant + 1, R =:= Grant + 1 -> mutual;
+classify({_, _, {removed, L}}, {_, PeerGrant, _}) when L > PeerGrant -> stale;
+classify({_, Grant, _}, {_, _, {removed, G}}) when is_integer(G), G > Grant -> expired;
+classify({_, Grant, {active, PeerGrant}}, {_, PeerGrant, {active, Grant}}) -> valid;
+classify(_, _) -> unknown.
+
+notify(Peer, TargetGrant, Summary) ->
+    Msg = {member_expired, node(), TargetGrant, Summary},
+    erlang:send({ekka_node_monitor, Peer}, {'$gen_cast', Msg}, [noconnect]).
+
+warn_mutual(Peer, {Id, Grant, {removed, L}}, {_, PeerGrant, {removed, R}}) ->
+    Key = {?MODULE, mutual_removal, Peer},
+    Now = erlang:monotonic_time(second),
+    case get(Key) of
+        {Id, L, R, Last} when Now - Last < 60 -> ok;
+        _ ->
+            put(Key, {Id, L, R, Now}),
+            logger:critical("Mutual member removal: cluster=~p node=~p grant=~p peer=~p peer_grant=~p "
+                            "local_removal=~p peer_removal=~p. Keeping both sides separate. "
+                            "Stop writes, preserve both data sets and select a recovery source manually.",
+                            [Id, node(), Grant, Peer, PeerGrant, L, R]),
+            case ekka:callback(mutual_removal) of
+                {ok, Alert} ->
+                    Alert(#{node => node(), peer => Peer, grant => Grant, peer_grant => PeerGrant,
+                            local_removal => L, peer_removal => R});
+                undefined -> ok
+            end
+    end.
 
 latest(Decisions) ->
     case lists:reverse(lists:usort([{G, S} || {S, G} <- Decisions])) of
