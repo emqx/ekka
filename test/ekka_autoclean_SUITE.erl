@@ -159,6 +159,9 @@ t_mutual_removal(_) ->
              ok = erpc:call(N, ekka, callback, [invalidated, fun() ->
                  Test ! {expired, node(), self()},
                  receive stop -> ok after 10000 -> ok end
+             end]),
+             ok = erpc:call(N, ekka, callback, [mutual_removal, fun(Details) ->
+                 Test ! {mutual, node(), Details}
              end])
          end || N <- [A,B]],
         Cookie = erpc:call(B, erlang, get_cookie, []),
@@ -178,15 +181,17 @@ t_mutual_removal(_) ->
         %% One event must communicate both decisions without reporting a new partition.
         Monitor = erpc:call(A, erlang, whereis, [ekka_node_monitor]),
         ekka_node_monitor_SUITE:inconsistent(Monitor, B),
-        Shutdown = [receive {expired, N, Worker} -> Worker after 6000 -> error({still_active, N}) end
-                    || N <- [A,B]],
         [begin
+             receive {mutual, N, #{peer := Peer, local_removal := 2, peer_removal := 2}} -> ok
+             after 6000 -> error({missing_mutual_removal, N}) end,
              ?assertEqual([], erpc:call(N, ekka_node_monitor, partitions, [])),
-             ?assertEqual({error, {member_rejected, {expired, Id, 1, {removed, 2}}}},
-                          erpc:call(N, ekka_member_admission, status, []))
-         end || N <- [A,B]],
-        [Worker ! stop || Worker <- Shutdown],
-        [ekka_member_admission_SUITE:down(N) || N <- [A,B]]
+             ?assertEqual(ok, erpc:call(N, ekka_member_admission, status, [])),
+             ?assertEqual(ok, erpc:call(N, ekka_member_state, sync, [periodic])),
+             ?assertEqual({Id, 1, {active, 1}}, erpc:call(N, ekka_member_admission, current, [N])),
+             ?assertEqual([N], erpc:call(N, mnesia, system_info, [running_db_nodes]))
+         end || {N, Peer} <- [{A,B}, {B,A}]],
+        receive {expired, N, _} -> error({unexpected_expiry, N})
+        after 2000 -> ok end
     after
         ekka_ct:stop_slave(B),
         ekka_ct:stop_slave(A)

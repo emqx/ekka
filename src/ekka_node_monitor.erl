@@ -233,8 +233,8 @@ handle_cast({heartbeat, _FromNode}, State) ->
 handle_cast({heartbeat, FromNode, Summary}, State) ->
     _ = ekka_member_admission:check_peer(FromNode, Summary),
     {noreply, State};
-handle_cast({member_expired, Id, Grant, Decision}, State) ->
-    _ = ekka_member_admission:observe(Id, Grant, Decision),
+handle_cast({member_expired, Peer, Grant, Summary}, State) ->
+    _ = ekka_member_admission:check_notice(Peer, Grant, Summary),
     {noreply, State};
 
 handle_cast({suspect, FromNode, TargetNode}, State) ->
@@ -265,6 +265,7 @@ handle_cast(Msg, State) ->
 
 handle_info({nodeup, Node, _Info}, State) ->
     ekka_membership:node_up(Node),
+    check_returning_member(Node),
     {noreply, State};
 
 handle_info({nodedown, Node, _Info}, State) ->
@@ -351,7 +352,9 @@ handle_info({autoheal, Msg}, State) ->
 
 handle_info(heartbeat, State0) ->
     State = prune_partitions(State0),
-    lists:foreach(fun heartbeat/1, ekka_mnesia:cluster_nodes(all) -- [node()]),
+    Members = ekka_mnesia:cluster_nodes(all),
+    lists:foreach(fun heartbeat/1, Members -- [node()]),
+    lists:foreach(fun check_returning_member/1, nodes() -- Members),
     %% A monitor reloaded over an existing partition may have lost its retry timer.
     maybe_resume_retry(State#state.partitions),
     {noreply, ensure_heartbeat(State#state{heartbeat = undefined})};
@@ -391,6 +394,18 @@ code_change(_OldVsn, State, _Extra) ->
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
+
+%% A removed peer may reconnect without a Mnesia partition event. Never dial it.
+check_returning_member(Node) ->
+    case ekka_member_admission:identity(Node) of
+        {_, _, {removed, _}} = Summary -> connected_heartbeat(Node, Summary);
+        {_, _, {active, G}} = Summary when G > 1 -> connected_heartbeat(Node, Summary);
+        _ -> ok
+    end.
+
+connected_heartbeat(Node, Summary) ->
+    Msg = {heartbeat, node(), Summary},
+    erlang:send({?SERVER, Node}, {'$gen_cast', Msg}, [noconnect]).
 
 heartbeat(Node) ->
     case ekka_member_admission:identity(Node) of

@@ -200,13 +200,23 @@ sync_snapshot(Mode, Id, Grant, Table) ->
         _ -> {error, member_identity_unavailable}
     end.
 
-read_rows({event, N}) ->
-    case lookup(N) of
+%% Dirty reads can follow where_to_read to a different node during a replica load.
+read_rows(Mode) ->
+    case local_ready() of
+        true -> local_rows(Mode);
+        false -> {error, local_member_replica}
+    end.
+
+local_rows({event, N}) ->
+    case local_lookup(N) of
         {ok, Row} -> {ok, [Row]};
         missing -> {ok, []};
         unavailable -> {error, removal_table_unavailable}
     end;
-read_rows(_) -> rows().
+local_rows(_) ->
+    try checked_rows(ets:tab2list(?MODULE))
+    catch error:badarg -> {error, removal_table_unavailable}
+    end.
 
 compare_members(Mode, Id, Table, Saved) ->
     Schema = mnesia:system_info(db_nodes),
@@ -566,12 +576,14 @@ local_decision(Node) ->
 
 rows() ->
     try mnesia:dirty_match_object(#ekka_member_state{_ = '_'}) of
-        Rows ->
-            case lists:all(fun valid/1, Rows) of
-                true -> {ok, Rows};
-                false -> {error, invalid_member_record}
-            end
+        Rows -> checked_rows(Rows)
     catch exit:{aborted, Reason} -> {error, Reason}
+    end.
+
+checked_rows(Rows) ->
+    case lists:all(fun valid/1, Rows) of
+        true -> {ok, Rows};
+        false -> {error, invalid_member_record}
     end.
 
 valid(#ekka_member_state{node = N, state = State, generation = G, attempt = A, extra = Extra})
