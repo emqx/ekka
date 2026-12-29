@@ -12,7 +12,7 @@
 
 -export([lookup/1, rows/0, finish/3, decision/1, pending/1, receipt/3, legacy_operation/2, sync/1, repair_locked/1]).
 -export([join_source/1, join_target/2, commit_join/4, cleanup/1, confirm_cleanup/1, local_decision/1]).
--export([diagnostics/1, inventory/0, removed_generation/1]).
+-export([diagnostics/1, inventory/0, legacy_identity/0, removed_generation/1]).
 
 -include("ekka.hrl").
 
@@ -431,6 +431,11 @@ protocol() ->
     try
         yes = mnesia:system_info(is_running),
         true = lists:member(node(), mnesia:system_info(running_db_nodes)),
+        table_protocol()
+    catch _:_ -> unavailable end.
+
+table_protocol() ->
+    try
         case lists:member({protocol, enabled}, mnesia:table_info(?MODULE, user_properties)) of
             true -> enabled;
             false -> legacy
@@ -439,6 +444,31 @@ protocol() ->
         exit:{aborted, {no_exists, ?MODULE, user_properties}} -> legacy;
         _:_ -> unavailable
     end.
+
+%% A split can prevent the first table creation as well as activation.
+%% Never consult another replica or prepare the identity during a report.
+-spec legacy_identity() -> {ok, term()} | {error, atom()}.
+legacy_identity() ->
+    try
+        true = is_pid(whereis(?MODULE)) andalso capable(),
+        ok = ekka_member_admission:status(),
+        true = lists:member(node(), mnesia_lib:val({current, db_nodes})),
+        legacy = table_protocol(),
+        Id = mnesia:table_info(schema, cookie),
+        case ekka_member_snapshot:read() of
+            {ok, #{joining := true}} -> {error, incomplete_join};
+            {error, _} -> {error, membership_unavailable};
+            Snapshot ->
+                case fresh_source(legacy, Id, node(), Snapshot) andalso no_member_decisions() of
+                    true -> {ok, Id};
+                    false -> {error, conflicting_member_decisions}
+                end
+        end
+    catch _:_ -> {error, unconfirmed_membership} end.
+
+no_member_decisions() ->
+    not lists:member(?MODULE, mnesia:system_info(tables)) orelse
+        (local_ready() andalso ets:info(?MODULE, size) =:= 0).
 
 %% Report the local replica and file separately. Neither proves what a peer persisted.
 diagnostics(Target) ->

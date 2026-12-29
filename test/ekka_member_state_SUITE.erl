@@ -8,7 +8,7 @@
 
 all() ->
     [t_activation_barriers, t_activation_retry, t_prepared_restart, t_activation_during_autoclean,
-     t_member_state_identity, t_single_member_row, t_inventory,
+     t_member_state_identity, t_single_member_row, t_inventory, t_legacy_identity,
      t_registration_order, t_retained_copy, t_copy_before_removal, t_aborted_online, t_repeated_removal_aborted,
      t_repeated_abort_initiator_down, t_detached_schema,
      t_independent_caller, t_online_guard_worker, t_prepare_busy, t_offline_leaving_event, t_rolling_activation, t_join_legacy_cluster,
@@ -81,7 +81,7 @@ init_per_testcase(Case, Config) ->
             _ -> Peers
         end,
         [ok = erpc:call(N, ekka, join, [A]) || N <- ToJoin],
-        case Rolling orelse lists:member(Case, [t_activation_barriers, t_activation_retry, t_prepared_restart,
+        case Rolling orelse lists:member(Case, [t_activation_barriers, t_activation_retry, t_prepared_restart, t_legacy_identity,
                                                t_activation_during_autoclean]) of
             true -> ok;
             _ -> [enable_callbacks(N) || N <- Nodes], await_enabled(A)
@@ -956,6 +956,9 @@ t_isolated_upgrade(Config) ->
         ?assertEqual(lists:sort(Nodes), lists:sort(erpc:call(N, mnesia, system_info, [db_nodes]))),
         ?assertEqual(legacy, erpc:call(N, ekka_member_state, protocol, [])),
         ?assertNot(lists:member(ekka_member_state, erpc:call(N, mnesia, system_info, [tables]))),
+        enable_callbacks(N),
+        ?assertEqual({ok, cookie(N)}, erpc:call(N, ekka_member_state, legacy_identity, [])),
+        ?assertEqual(missing, erpc:call(N, ekka_member_snapshot, read, [])),
         case N of A -> ok = stop_clean(A); B -> ok end
     end || N <- Nodes],
     A = ekka_ct:start_slave(node, name(A)),
@@ -1241,7 +1244,33 @@ t_inventory(Config) ->
     ?assertNot(erpc:call(A, ekka_mnesia, initial_schema, [])),
     hold_expiry(B),
     ok = erpc:call(A, ekka_member_state, register_pending, [B, make_ref()]),
-    ?assertEqual(unconfirmed, erpc:call(A, ekka_member_state, inventory, [])).
+    ?assertEqual(unconfirmed, erpc:call(A, ekka_member_state, inventory, [])),
+    ?assertEqual({error, unconfirmed_membership}, erpc:call(A, ekka_member_state, legacy_identity, [])).
+
+t_legacy_identity(Config) ->
+    [A, B] = proplists:get_value(nodes, Config),
+    Read = fun() -> erpc:call(A, ekka_member_state, legacy_identity, []) end,
+    ?assertEqual({error, unconfirmed_membership}, Read()),
+    enable_callbacks(A),
+    maintain(A),
+    Id = cookie(A),
+    {ok, Snapshot} = erpc:call(A, ekka_member_snapshot, read, []),
+    ?assertEqual({ok, Id}, Read()),
+    ok = erpc:call(A, meck, new, [ekka_member_snapshot, [passthrough, no_link]]),
+    [begin
+        ok = erpc:call(A, meck, expect, [ekka_member_snapshot, read, 0, Result]),
+        ?assertEqual(Expected, Read())
+    end || {Result, Expected} <- [
+        {missing, {ok, Id}},
+        {{error, eacces}, {error, membership_unavailable}},
+        {{ok, Snapshot#{joining := true}}, {error, incomplete_join}},
+        {{ok, Snapshot#{cluster_id := other}}, {error, conflicting_member_decisions}},
+        {{ok, Snapshot#{local_generation := 3}}, {error, conflicting_member_decisions}},
+        {{ok, Snapshot#{members := #{B => {removed, 2}}}}, {error, conflicting_member_decisions}}
+    ]],
+    ok = erpc:call(A, meck, unload, [ekka_member_snapshot]),
+    ok = erpc:call(A, mnesia, dirty_write, [{ekka_member_state, B, active, 1, {make_ref(), pending}, #{}}]),
+    ?assertEqual({error, conflicting_member_decisions}, Read()).
 
 await_inventory(Node, Id, Members, Rejoining) ->
     Expected = {ok, #{cluster_id => Id, members => Members, rejoining => Rejoining}},
